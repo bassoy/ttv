@@ -25,6 +25,14 @@
 #include <thread>
 #include <iostream>
 #include <utility>
+#include <fstream>
+#include <set>
+#include <string>
+#include <vector>
+
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #include "matrix_times_vector.h"
 #include "workload_computation.h"
@@ -54,38 +62,34 @@
 
 namespace tlib::ttv::detail{
 
-static inline unsigned get_number_cores() 
+/** \brief Returns the number of physical cores in the affinity mask of the process */
+static inline unsigned get_number_cores()
 {
+    auto cpus = std::vector<int>{};
+#ifdef __linux__
+    auto mask = cpu_set_t{};
+    CPU_ZERO(&mask);
+    if(sched_getaffinity(0, sizeof(mask), &mask) == 0)
+        for(int i = 0; i < CPU_SETSIZE; ++i)
+            if(CPU_ISSET(i, &mask))
+                cpus.push_back(i);
+#endif
 
-    const char* command_sockets = "lscpu | grep 'Socket' | cut -d':' -f2 | tr -d ' '";
-    const char* command_cores   = "lscpu | grep 'socket' | cut -d':' -f2 | tr -d ' '";
-
-    unsigned num_sockets = 0;
-    unsigned num_cores_per_socket = 0;
-    
-    char output[10];
-
-    FILE* fp = nullptr;
-    fp = popen(command_sockets, "r");
-    if (fp) {
-        if(std::fgets(output, sizeof(output), fp) != nullptr)
-            num_sockets = std::atoi(output);
-        pclose(fp);
+    auto cores = std::set<std::pair<int,int>>{};
+    for(auto i : cpus){
+        auto const dir = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/topology/";
+        auto package = std::ifstream(dir + "physical_package_id");
+        auto core    = std::ifstream(dir + "core_id");
+        int p = 0, c = 0;
+        if(package >> p && core >> c)
+            cores.insert({p, c});
     }
-    fp = popen(command_cores, "r");
-    if (fp) {
-        if(std::fgets(output, sizeof(output), fp) != nullptr)
-            num_cores_per_socket = std::atoi(output);
-        pclose(fp);
-    } 
 
-    unsigned num_cores = num_sockets*num_cores_per_socket;
-    unsigned num_logical_cores = std::thread::hardware_concurrency();
-    
-    if(0u == num_cores || num_cores > num_logical_cores)
-        num_cores = num_logical_cores;
-
-    return num_cores;
+    if(!cores.empty())
+        return unsigned(cores.size());
+    if(!cpus.empty())
+        return unsigned(cpus.size());
+    return std::max(1u, std::thread::hardware_concurrency());
 }
 
 template<class size_t>
@@ -143,16 +147,7 @@ inline void set_omp_nested()
 #endif
 }
 
-/* @brief Sets the number of inner BLAS threads that each thread of an outer parallel loop uses
- *
- * Every thread of the team creates one object at the start of the parallel region.
- * MKL keeps the value per thread, so the destructor restores the previous value of the thread.
- * Otherwise a later par-loop or par-blas call on the same pooled thread would still use it.
- * OpenBLAS and BLIS keep one value for all threads, so every thread must pass the same number.
- * Their destructor does nothing, since each variant sets its global BLAS threads before computing.
- *
- * \param num number of BLAS threads, at least one
-*/
+/** \brief Sets the BLAS threads of a loop thread, MKL restores the previous thread-local value at destruction */
 class inner_blas_threads
 {
 public:
@@ -179,29 +174,23 @@ private:
   [[maybe_unused]] int previous_ = 0;
 };
 
-/* @brief Splits the cores into loop threads and BLAS threads per loop thread
+struct thread_split { unsigned loop_threads; unsigned blas_threads; };
+
+/** \brief Splits the cores into loop threads and BLAS threads whose product does not exceed the cores
  *
- * The product of both never exceeds the number of cores.
- * With ploop = 0, the loop gets as many threads as it has independent iterations, at most all cores.
- *
- * \param ploop requested number of loop threads, or 0
+ * \param loop_threads number of loop threads, 0 picks min(iterations, cores)
  * \param iterations number of independent loop iterations
- * \returns pair (loop threads, BLAS threads per loop thread)
 */
-inline std::pair<unsigned,unsigned> split_threads(unsigned ploop, std::size_t iterations)
+inline thread_split split_threads(unsigned loop_threads, std::size_t iterations)
 {
   static const unsigned cores = get_number_cores();
-  if(ploop == 0u)
-    ploop = unsigned(std::min<std::size_t>(iterations, cores));
-  ploop = std::clamp(ploop, 1u, cores);
-  return {ploop, std::max(1u, cores/ploop)};
+  if(loop_threads == 0u)
+    loop_threads = unsigned(std::min<std::size_t>(iterations, cores));
+  loop_threads = std::clamp(loop_threads, 1u, cores);
+  return {loop_threads, std::max(1u, cores/loop_threads)};
 }
 
-/* @brief Enables nested parallelism while it exists and restores the previous state afterwards
- *
- * Needed when parallel loops call multithreaded BLAS.
- * MKL runs single-threaded inside a parallel region unless its dynamic adjustment is off.
-*/
+/** \brief Enables nested parallelism and disables MKL dynamic threads until destruction */
 class nested_parallelism
 {
 public:
@@ -959,13 +948,13 @@ inline void ttv(
 
 
 
-// parallelize the outer dimensions with ploop threads, each calling gemv with cores/ploop threads
+// parallelize the outer dimensions with loop_threads threads, each calling gemv with cores/loop_threads threads
 template<class value_t, class size_t>
 inline void ttv(
 			execution_policy::parallel_loop_blas_t, slicing_policy::slice_t, fusion_policy::all_t,
       unsigned const m,
       unsigned const p,
-      unsigned const ploop,
+      unsigned const loop_threads,
 			value_t const*const a, size_t const*const na, size_t const*const wa, size_t const*const pia,
 			value_t const*const b, size_t const*const nb,
 			value_t      *const c, size_t const*const nc, size_t const*const wc, size_t const*const pic
@@ -1012,15 +1001,13 @@ inline void ttv(
 		//auto const nn = na2.product();
 		auto va2 = generate_strides(na2,pia2); // same for a and c
 
-    // omp_threads * blas_threads <= cores, otherwise the threads oversubscribe the cores
-    auto const threads      = split_threads(ploop, nn);
-    auto const omp_threads  = threads.first;
-    auto const blas_threads = threads.second;
-    auto const nested       = nested_parallelism{};
+    // loop_threads * blas_threads <= cores, otherwise the threads oversubscribe the cores
+    auto const split  = split_threads(loop_threads, nn);
+    auto const nested = nested_parallelism{};
 
-    #pragma omp parallel num_threads(omp_threads) proc_bind(spread)
+    #pragma omp parallel num_threads(split.loop_threads) proc_bind(spread)
     {
-      auto const inner_blas = inner_blas_threads{blas_threads};
+      auto const inner_blas = inner_blas_threads{split.blas_threads};
 
       #pragma omp for schedule(static)
       for(size_t k = 0; k < nn; ++k){
@@ -1440,13 +1427,13 @@ inline void ttv(
 
 
 
-// parallelize the outer dimensions with ploop threads, each calling gemv with cores/ploop threads
+// parallelize the outer dimensions with loop_threads threads, each calling gemv with cores/loop_threads threads
 template<class value_t, class size_t>
 inline void ttv(
 			execution_policy::parallel_loop_blas_t, slicing_policy::subtensor_t, fusion_policy::all_t,
             unsigned const m,
             unsigned const p,
-            unsigned const ploop,
+            unsigned const loop_threads,
 			value_t const*const __restrict a, size_t const*const na, size_t const*const wa, size_t const*const pia,
 			value_t const*const __restrict b, size_t const*const nb,
 			value_t      *const __restrict c, size_t const*const nc, size_t const*const wc, size_t const*const pic
@@ -1478,15 +1465,13 @@ inline void ttv(
 		auto const wa_m1 = wa[pia[inv_pia_m  ]-1];
 		auto const wc_m1 = wc[pic[inv_pia_m-1]-1];
 		
-    // omp_threads * blas_threads <= cores, otherwise the threads oversubscribe the cores
-    auto const threads      = split_threads(ploop, num);
-    auto const omp_threads  = threads.first;
-    auto const blas_threads = threads.second;
-    auto const nested       = nested_parallelism{};
+    // loop_threads * blas_threads <= cores, otherwise the threads oversubscribe the cores
+    auto const split  = split_threads(loop_threads, num);
+    auto const nested = nested_parallelism{};
 
-    #pragma omp parallel num_threads(omp_threads) proc_bind(spread)
+    #pragma omp parallel num_threads(split.loop_threads) proc_bind(spread)
     {
-      auto const inner_blas = inner_blas_threads{blas_threads};
+      auto const inner_blas = inner_blas_threads{split.blas_threads};
 
       #pragma omp for schedule(static)
       for(size_t i = 0; i < num; ++i){
