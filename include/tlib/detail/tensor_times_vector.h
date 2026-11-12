@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <thread>
 #include <iostream>
+#include <utility>
 
 #include "matrix_times_vector.h"
 #include "workload_computation.h"
@@ -32,6 +33,10 @@
 #include "strides.h"
 #include "index.h"
 
+// omp.h comes first: blis.h of AOCL includes it inside extern "C", which GCC 15 rejects
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifdef USE_OPENBLAS
 #include <cblas.h>
@@ -45,10 +50,6 @@
 #ifdef USE_BLIS
 #include <blis.h>
 #include <cblas.h>
-#endif
-
-#ifdef _OPENMP
-#include <omp.h>
 #endif
 
 namespace tlib::ttv::detail{
@@ -141,6 +142,86 @@ inline void set_omp_nested()
 #endif
 #endif
 }
+
+/* @brief Sets the number of inner BLAS threads that each thread of an outer parallel loop uses
+ *
+ * MKL keeps the value per thread. OpenBLAS and BLIS keep one value for all threads,
+ * so every thread of a team must pass the same number.
+ *
+ * \param num number of BLAS threads, at least one
+*/
+inline void set_inner_blas_threads(unsigned num)
+{
+#ifdef USE_MKL
+  mkl_set_num_threads_local(int(num));
+#else
+  set_blas_threads(num);
+#endif
+}
+
+/* @brief Resets the inner BLAS threads of the calling thread to the global value (MKL only) */
+inline void reset_inner_blas_threads()
+{
+#ifdef USE_MKL
+  mkl_set_num_threads_local(0);
+#endif
+}
+
+/* @brief Splits the cores into loop threads and BLAS threads per loop thread
+ *
+ * The product of both never exceeds the number of cores.
+ * With ploop = 0, the loop gets as many threads as it has independent iterations, at most all cores.
+ *
+ * \param ploop requested number of loop threads, or 0
+ * \param iterations number of independent loop iterations
+ * \returns pair (loop threads, BLAS threads per loop thread)
+*/
+inline std::pair<unsigned,unsigned> split_threads(unsigned ploop, std::size_t iterations)
+{
+  static const unsigned cores = get_number_cores();
+  if(ploop == 0u)
+    ploop = unsigned(std::min<std::size_t>(iterations, cores));
+  ploop = std::clamp(ploop, 1u, cores);
+  return {ploop, std::max(1u, cores/ploop)};
+}
+
+/* @brief Enables nested parallelism while it exists and restores the previous state afterwards
+ *
+ * Needed when parallel loops call multithreaded BLAS.
+ * MKL runs single-threaded inside a parallel region unless its dynamic adjustment is off.
+*/
+class nested_parallelism
+{
+public:
+  nested_parallelism()
+  {
+#ifdef _OPENMP
+    levels_ = omp_get_max_active_levels();
+    omp_set_max_active_levels(std::max(levels_, 2));
+#endif
+#ifdef USE_MKL
+    dynamic_ = mkl_get_dynamic();
+    mkl_set_dynamic(0);
+#endif
+  }
+
+  ~nested_parallelism()
+  {
+#ifdef _OPENMP
+    omp_set_max_active_levels(levels_);
+#endif
+#ifdef USE_MKL
+    mkl_set_dynamic(dynamic_);
+#endif
+  }
+
+  nested_parallelism(nested_parallelism const&) = delete;
+  nested_parallelism& operator=(nested_parallelism const&) = delete;
+
+private:
+  [[maybe_unused]] int levels_  = 1;
+  [[maybe_unused]] int dynamic_ = 1;
+};
 
 
 
@@ -866,25 +947,23 @@ inline void ttv(
 
 
 
+// parallelize the outer dimensions with ploop threads, each calling gemv with cores/ploop threads
 template<class value_t, class size_t>
 inline void ttv(
-			execution_policy::parallel_loop_blas_t, slicing_policy::slice_t, fusion_policy::all_t,	
+			execution_policy::parallel_loop_blas_t, slicing_policy::slice_t, fusion_policy::all_t,
       unsigned const m,
       unsigned const p,
-      double ratio,
+      unsigned const ploop,
 			value_t const*const a, size_t const*const na, size_t const*const wa, size_t const*const pia,
 			value_t const*const b, size_t const*const nb,
 			value_t      *const c, size_t const*const nc, size_t const*const wc, size_t const*const pic
 			)
 {
-  static const unsigned cores = get_number_cores();
 	if(!is_case<8>(p,m,pia)){
 		set_blas_threads_max();
-		assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {
-    set_omp_nested();
 		assert(is_case<8>(p,m,pia));
 		assert(m > 0);
 		assert(p>2);
@@ -921,22 +1000,42 @@ inline void ttv(
 		//auto const nn = na2.product();
 		auto va2 = generate_strides(na2,pia2); // same for a and c
 
-    const auto ompthreads = unsigned (double(cores)*ratio);
-    const auto blasthreads = unsigned (double(cores)*(1.0-ratio)); 
+    // omp_threads * blas_threads <= cores, otherwise the threads oversubscribe the cores
+    auto const threads      = split_threads(ploop, nn);
+    auto const omp_threads  = threads.first;
+    auto const blas_threads = threads.second;
+    auto const nested       = nested_parallelism{};
 
-    #pragma omp parallel for schedule(static) num_threads(ompthreads) proc_bind(spread)
-		for(size_t k = 0; k < nn; ++k){
+    #pragma omp parallel num_threads(omp_threads) proc_bind(spread)
+    {
+      set_inner_blas_threads(blas_threads);
 
-      set_blas_threads(blasthreads);
-      assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
-		
-			auto ka = at_at_1(k, va2, wa2, pia2);
-			auto kc = at_at_1(k, va2, wc2, pia2);
-			auto const*const ap = a + ka;
-			auto      *const cp = c + kc;
-			gemv_col_blas( ap,b,cp, na_pia_1, na_m, wa_m  );
-		}
+      #pragma omp for schedule(static)
+      for(size_t k = 0; k < nn; ++k){
+        auto ka = at_at_1(k, va2, wa2, pia2);
+        auto kc = at_at_1(k, va2, wc2, pia2);
+        auto const*const ap = a + ka;
+        auto      *const cp = c + kc;
+        gemv_col_blas( ap,b,cp, na_pia_1, na_m, wa_m  );
+      }
+
+      reset_inner_blas_threads();
+    }
 	}
+}
+
+// parallelize the outer dimensions, the loop gets as many threads as it has iterations
+template<class value_t, class size_t>
+inline void ttv(
+			execution_policy::parallel_loop_blas_t ep, slicing_policy::slice_t sp, fusion_policy::all_t fp,
+      unsigned const m,
+      unsigned const p,
+			value_t const*const a, size_t const*const na, size_t const*const wa, size_t const*const pia,
+			value_t const*const b, size_t const*const nb,
+			value_t      *const c, size_t const*const nc, size_t const*const wc, size_t const*const pic
+			)
+{
+  ttv(ep, sp, fp, m, p, 0u, a, na, wa, pia, b, nb, c, nc, wc, pic);
 }
 
 
@@ -1331,25 +1430,23 @@ inline void ttv(
 
 
 
+// parallelize the outer dimensions with ploop threads, each calling gemv with cores/ploop threads
 template<class value_t, class size_t>
 inline void ttv(
 			execution_policy::parallel_loop_blas_t, slicing_policy::subtensor_t, fusion_policy::all_t,
             unsigned const m,
             unsigned const p,
-            double ratio,
+            unsigned const ploop,
 			value_t const*const __restrict a, size_t const*const na, size_t const*const wa, size_t const*const pia,
 			value_t const*const __restrict b, size_t const*const nb,
 			value_t      *const __restrict c, size_t const*const nc, size_t const*const wc, size_t const*const pic
 			)
 {
-  static const unsigned cores = get_number_cores();	
 	if(!is_case<8>(p,m,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {
-    set_omp_nested();
 		assert(is_case<8>(p,m,pia));
 		assert(m>0);
 		
@@ -1371,19 +1468,39 @@ inline void ttv(
 		auto const wa_m1 = wa[pia[inv_pia_m  ]-1];
 		auto const wc_m1 = wc[pic[inv_pia_m-1]-1];
 		
-		const auto ompthreads = unsigned (double(cores)*ratio);
-    const auto blasthreads = unsigned (double(cores)*(1.0-ratio)); 
+    // omp_threads * blas_threads <= cores, otherwise the threads oversubscribe the cores
+    auto const threads      = split_threads(ploop, num);
+    auto const omp_threads  = threads.first;
+    auto const blas_threads = threads.second;
+    auto const nested       = nested_parallelism{};
 
-    #pragma omp parallel for schedule(static) num_threads(ompthreads) proc_bind(spread) 
-		for(size_t i = 0; i < num; ++i){
+    #pragma omp parallel num_threads(omp_threads) proc_bind(spread)
+    {
+      set_inner_blas_threads(blas_threads);
 
-      set_blas_threads(blasthreads);
-      assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
-		
-			loops_over_gemv_subtensors
-				(gemv_col_blas<value_t,size_t>,  inv_pia_m-1, inv_pia_m-1, wa_m, na_m, wa_m, inv_pia_m, a+i*wa_m1,na,wa,pia,    b,   c+i*wc_m1,nc,wc,pic );
-		}
+      #pragma omp for schedule(static)
+      for(size_t i = 0; i < num; ++i){
+        loops_over_gemv_subtensors
+          (gemv_col_blas<value_t,size_t>,  inv_pia_m-1, inv_pia_m-1, wa_m, na_m, wa_m, inv_pia_m, a+i*wa_m1,na,wa,pia,    b,   c+i*wc_m1,nc,wc,pic );
+      }
+
+      reset_inner_blas_threads();
+    }
 	}
+}
+
+// parallelize the outer dimensions, the loop gets as many threads as it has iterations
+template<class value_t, class size_t>
+inline void ttv(
+			execution_policy::parallel_loop_blas_t ep, slicing_policy::subtensor_t sp, fusion_policy::all_t fp,
+            unsigned const m,
+            unsigned const p,
+			value_t const*const __restrict a, size_t const*const na, size_t const*const wa, size_t const*const pia,
+			value_t const*const __restrict b, size_t const*const nb,
+			value_t      *const __restrict c, size_t const*const nc, size_t const*const wc, size_t const*const pic
+			)
+{
+  ttv(ep, sp, fp, m, p, 0u, a, na, wa, pia, b, nb, c, nc, wc, pic);
 }
 
 

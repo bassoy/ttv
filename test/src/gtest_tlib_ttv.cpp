@@ -93,7 +93,7 @@ ttv_check_recursive(
 
 
 
-template<class value_type, class size_type, class execution_policy, class slicing_policy, class fusion_policy>
+template<class value_type, class size_type, class execution_policy, class slicing_policy, class fusion_policy, class ... extra_t>
 inline void 
 ttv_check(
 	execution_policy ep, slicing_policy sp, fusion_policy fp,
@@ -102,7 +102,8 @@ ttv_check(
 	std::vector<value_type> const& b,
 	std::vector<size_type> const& na, // shape tuple for a
 	std::vector<size_type> const& wa, // stride tuple for a
-	std::vector<size_type> const& pia) // layout tuple for a
+	std::vector<size_type> const& pia, // layout tuple for a
+	extra_t ... extra)
 {
 	assert(na.size() == wa .size());
 	assert(wa.size() == pia.size());
@@ -124,7 +125,10 @@ ttv_check(
 	
 	auto c = std::vector(nnc,value_type{});
 	
-	ttv(ep,sp,fp,  q,p,  a.data(), na.data(), wa.data(), pia.data(), b.data(), nb.data(), c.data(), nc.data(), wc.data(), pic.data());
+	if constexpr (sizeof...(extra) == 0)
+		ttv(ep,sp,fp,  q,p,  a.data(), na.data(), wa.data(), pia.data(), b.data(), nb.data(), c.data(), nc.data(), wc.data(), pic.data());
+	else
+		detail::ttv(ep,sp,fp,  unsigned(q),unsigned(p), extra...,  a.data(), na.data(), wa.data(), pia.data(), b.data(), nb.data(), c.data(), nc.data(), wc.data(), pic.data());
 	
 	
 //	std::cout <<"c = [ "; std::copy(c.begin(), c.end(), std::ostream_iterator<value_type>(std::cout, " ")); std::cout <<"];" << std::endl;
@@ -143,8 +147,9 @@ ttv_check(
 
 
 
-template<class value_type, class size_type, class execution_policy, class slicing_policy, class fusion_policy, unsigned rank>
-inline void check_tensor_times_vector(const size_type init, const size_type steps)
+// extra arguments are passed to detail::ttv after the order p, e.g. the number of loop threads
+template<class value_type, class size_type, class execution_policy, class slicing_policy, class fusion_policy, unsigned rank, class ... extra_t>
+inline void check_tensor_times_vector(const size_type init, const size_type steps, extra_t ... extra)
 {
 
 	auto init_v  = std::vector<size_type>(rank,init );
@@ -181,7 +186,7 @@ inline void check_tensor_times_vector(const size_type init, const size_type step
 				
 //				std::cout <<"a = [ "; std::copy(a.begin(), a.end(), std::ostream_iterator<value_type>(std::cout, " ")); std::cout <<"];" << std::endl;
 
-				ttv_check(ep,sp,fp,  q,a,b,na,wa,pia);
+				ttv_check(ep,sp,fp,  q,a,b,na,wa,pia, extra...);
 			}
 //			std::cout << std::endl;
 		}
@@ -438,3 +443,81 @@ TEST(TensorTimesVector, Combined)
 	check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,4u>(2,3);
 }
 
+
+TEST(TensorTimesVector, ParallelLoopBlasSlicesAll)
+{
+	using value_type       = double;
+	using size_type        = std::size_t;
+	using execution_policy = execution_policy::parallel_loop_blas_t;
+	using slicing_policy   = slicing_policy::slice_t;
+	using fusion_policy    = fusion_policy::all_t;
+
+	check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,2u>(2,2);
+	check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,3u>(2,2);
+	check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,4u>(2,2);
+}
+
+
+TEST(TensorTimesVector, ParallelLoopBlasSubtensorAll)
+{
+	using value_type       = double;
+	using size_type        = std::size_t;
+	using execution_policy = execution_policy::parallel_loop_blas_t;
+	using slicing_policy   = slicing_policy::subtensor_t;
+	using fusion_policy    = fusion_policy::all_t;
+
+	check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,2u>(2,2);
+	check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,3u>(2,2);
+	check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,4u>(2,2);
+}
+
+
+TEST(TensorTimesVector, ParallelLoopBlasSlicesAllThreadSplits)
+{
+	using value_type       = double;
+	using size_type        = std::size_t;
+	using execution_policy = execution_policy::parallel_loop_blas_t;
+	using slicing_policy   = slicing_policy::slice_t;
+	using fusion_policy    = fusion_policy::all_t;
+
+	auto const cores = detail::get_number_cores();
+
+	// small shapes keep the test cheap; 0 picks the split automatically, 2*cores is clamped
+	for(auto ploop : {0u, 1u, 2u, 2u*cores}){
+		check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,3u>(2,2, ploop);
+		check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,4u>(2,2, ploop);
+	}
+}
+
+
+TEST(TensorTimesVector, ParallelLoopBlasSubtensorAllThreadSplits)
+{
+	using value_type       = double;
+	using size_type        = std::size_t;
+	using execution_policy = execution_policy::parallel_loop_blas_t;
+	using slicing_policy   = slicing_policy::subtensor_t;
+	using fusion_policy    = fusion_policy::all_t;
+
+	auto const cores = detail::get_number_cores();
+
+	for(auto ploop : {0u, 1u, 2u, 2u*cores}){
+		check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,3u>(2,2, ploop);
+		check_tensor_times_vector<value_type,size_type,execution_policy,slicing_policy,fusion_policy,4u>(2,2, ploop);
+	}
+}
+
+
+TEST(SplitThreads, ProductNeverExceedsCores)
+{
+	auto const cores = detail::get_number_cores();
+	for(auto ploop : {0u, 1u, 2u, 3u, cores/2u, cores, 2u*cores})
+		for(auto iterations : {std::size_t{1}, std::size_t{2}, std::size_t{cores}, std::size_t{1000}}){
+			auto const [pl, pb] = detail::split_threads(ploop, iterations);
+			EXPECT_GE(pl, 1u);
+			EXPECT_GE(pb, 1u);
+			EXPECT_LE(pl*pb, cores);
+			if(ploop == 0u){
+				EXPECT_EQ(pl, std::min<std::size_t>(iterations, cores));
+			}
+		}
+}
