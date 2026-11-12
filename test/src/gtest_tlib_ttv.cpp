@@ -521,3 +521,17 @@ TEST(SplitThreads, ProductNeverExceedsCores)
 			}
 		}
 }
+
+
+#ifdef USE_MKL
+TEST(SplitThreads, InnerBlasThreadsRestoreMklValue)
+{
+	mkl_set_num_threads_local(3);
+	{
+		auto const inner = detail::inner_blas_threads{1u};
+		EXPECT_EQ(mkl_get_max_threads(), 1);
+	}
+	EXPECT_EQ(mkl_get_max_threads(), 3);
+	mkl_set_num_threads_local(0);
+}
+#endif
