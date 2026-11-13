@@ -537,6 +537,25 @@ TEST(SplitThreads, InnerBlasThreadsRestoreMklValue)
 #endif
 
 
+#if defined USE_MKL || defined USE_BLIS
+// MKL and BLIS keep the BLAS threads per thread, the OpenMP pool threads must get their previous value back
+TEST(SplitThreads, InnerBlasThreadsDoNotLeakIntoLoopThreads)
+{
+	auto const nested = detail::nested_parallelism{};
+	int before[2] = {}, after[2] = {};
+	#pragma omp parallel num_threads(2)
+	before[omp_get_thread_num()] = detail::get_blas_threads();
+	#pragma omp parallel num_threads(2)
+	{
+		auto const inner = detail::inner_blas_threads{unsigned(before[omp_get_thread_num()]) + 1u};
+	}
+	#pragma omp parallel num_threads(2)
+	after[omp_get_thread_num()] = detail::get_blas_threads();
+	EXPECT_EQ(after[0], before[0]);
+	EXPECT_EQ(after[1], before[1]);
+}
+#endif
+
 #ifdef __linux__
 TEST(SplitThreads, CoresWithinAffinityMask)
 {

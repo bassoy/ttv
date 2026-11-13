@@ -105,7 +105,7 @@ inline void set_blas_threads(size_t num)
 }
 
 
-inline unsigned get_blas_threads()
+inline int get_blas_threads()
 {
 #ifdef USE_OPENBLAS
     return openblas_get_num_threads();
@@ -138,16 +138,10 @@ inline void set_omp_threads(size_t num)
 #endif
 }
 
-inline void set_omp_nested()
-{
-#if defined _OPENMP 
-#if defined USE_OPENBLAS || defined USE_BLIS
-  omp_set_nested(true);
-#endif
-#endif
-}
-
-/** \brief Sets the BLAS threads of a loop thread, MKL restores the previous thread-local value at destruction */
+/** \brief Sets the BLAS threads of a loop thread, MKL and BLIS restore the previous thread-local value at destruction
+ *
+ * OpenBLAS keeps one global value, which every variant sets again before its first call.
+*/
 class inner_blas_threads
 {
 public:
@@ -155,6 +149,9 @@ public:
   {
 #ifdef USE_MKL
     previous_ = mkl_set_num_threads_local(int(num));
+#elif defined USE_BLIS
+    previous_ = get_blas_threads();
+    set_blas_threads(num);
 #else
     set_blas_threads(num);
 #endif
@@ -164,6 +161,9 @@ public:
   {
 #ifdef USE_MKL
     mkl_set_num_threads_local(previous_);
+#elif defined USE_BLIS
+    if(previous_ > 0)
+      set_blas_threads(previous_);
 #endif
   }
 
@@ -589,11 +589,11 @@ inline void ttv(execution_policy::parallel_task_t, slicing_policy::slice_t, fusi
 		value_t const*const b, size_t const*const nb,
 		value_t      *const c, size_t const*const nc, size_t const*const wc, size_t const*const pic )
 {
-    set_omp_nested(); 
+    auto const nested = nested_parallelism{};
     static const unsigned cores = get_number_cores();
     if(!is_case<8>(p,m,pia)){
         set_blas_threads_max();
-        assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+        assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
         mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
     }
     else {
@@ -625,11 +625,11 @@ inline void ttv(execution_policy::parallel_taskloop_t, slicing_policy::slice_t, 
                 value_t const*const b, size_t const*const nb,
                 value_t      *const c, size_t const*const nc, size_t const*const wc, size_t const*const pic )
 {
-    set_omp_nested(); 
+    auto const nested = nested_parallelism{};
     static const unsigned cores = get_number_cores();
     if(!is_case<8>(p,m,pia)){
         set_blas_threads_max();
-        assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+        assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
         mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
     }
     else {
@@ -666,7 +666,7 @@ inline void ttv(execution_policy::parallel_t, slicing_policy::slice_t, fusion_po
         mtv(execution_policy::par,m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
     }
     else {
-        set_omp_nested(); 
+        auto const nested = nested_parallelism{};
         assert(is_case<8>(p,m,pia));
 
         auto const inv_pia_m = compute_inverse_pia_m( pia, pic, p, m );
@@ -714,11 +714,11 @@ inline void ttv(execution_policy::parallel_loop_t, slicing_policy::slice_t, fusi
     static const unsigned cores = get_number_cores();
     if(!is_case<8>(p,m,pia)){
         set_blas_threads_max();
-        assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+        assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
         mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
     }
     else {
-        set_omp_nested(); 	
+        auto const nested = nested_parallelism{};
         assert(is_case<8>(p,m,pia));
 
         auto const inv_pia_m = compute_inverse_pia_m( pia, pic, p, m );
@@ -769,11 +769,11 @@ inline void ttv(
 	static const unsigned cores = get_number_cores();
 	if(!is_case<8>(p,m,pia)){
 		set_blas_threads_max();
-		assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+		assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {
-        set_omp_nested(); 
+        auto const nested = nested_parallelism{};
 		assert(is_case<8>(p,m,pia));
 		
 		auto const inv_pia_m = compute_inverse_pia_m( pia, pic, p, m );				
@@ -822,11 +822,11 @@ inline void ttv(
   static const unsigned cores = get_number_cores();
 	if(!is_case<8>(p,m,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {
-    set_omp_nested(); 
+    auto const nested = nested_parallelism{};
 		assert(is_case<8>(p,m,pia));
 		assert(m > 0);
 		assert(p>2);
@@ -891,7 +891,7 @@ inline void ttv(
 {
 	if(!is_case<8>(p,m,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= get_number_cores());
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(get_number_cores()));
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {
@@ -932,7 +932,7 @@ inline void ttv(
 
 		for(size_t k = 0; k < nn; ++k){
       set_blas_threads_max();
-      assert(get_blas_threads() > 1 || get_blas_threads() <= get_number_cores());
+      assert(get_blas_threads() > 1 || get_blas_threads() <= int(get_number_cores()));
 			auto ka = at_at_1(k, va2, wa2, pia2);
 			auto kc = at_at_1(k, va2, wc2, pia2);
 			auto const*const ap = a + ka;
@@ -1142,11 +1142,11 @@ inline void ttv(
   static const unsigned cores = get_number_cores();
 	if(!is_case<8>(p,m,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {
-  	set_omp_nested();
+  	auto const nested = nested_parallelism{};
 		assert(is_case<8>(p,m,pia));
 		auto const inv_pia_m = compute_inverse_pia_m( pia, pic, p, m );
 
@@ -1193,11 +1193,11 @@ inline void ttv(
   static const unsigned cores = get_number_cores();
 	if(!is_case<8>(p,m,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {
-	  set_omp_nested();
+	  auto const nested = nested_parallelism{};
 		assert(is_case<8>(p,m,pia));
 		auto const inv_pia_m = compute_inverse_pia_m( pia, pic, p, m );
 
@@ -1236,11 +1236,11 @@ inline void ttv(
   static const unsigned cores = get_number_cores();
 	if(!is_case<8>(p,m,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
 		mtv(execution_policy::par, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {
-  	set_omp_nested();
+  	auto const nested = nested_parallelism{};
 		assert(is_case<8>(p,m,pia));
 		assert(m>0);
 				
@@ -1288,11 +1288,11 @@ inline void ttv(
   static const unsigned cores = get_number_cores();
 	if(!is_case<8>(p,m,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {		
-    set_omp_nested();			
+    auto const nested = nested_parallelism{};
 		assert(m>0);			
 		assert(p>2);
 		assert(is_case<8>(p,m,pia));
@@ -1339,11 +1339,11 @@ inline void ttv(
     static const unsigned cores = get_number_cores();
 	if(!is_case<8>(p,m,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {
-    set_omp_nested();
+    auto const nested = nested_parallelism{};
 		assert(is_case<8>(p,m,pia));
 		assert(m>0);
 		
@@ -1390,7 +1390,7 @@ inline void ttv(
 {
 	if(!is_case<8>(p,m,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= get_number_cores());
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(get_number_cores()));
 		mtv(execution_policy::par_blas, m, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 	}
 	else {		
@@ -1416,7 +1416,7 @@ inline void ttv(
 		auto const wc_m1 = wc[pic[inv_pia_m-1]-1];
 
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= get_number_cores());
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(get_number_cores()));
 		
 		for(size_t i = 0; i < num; ++i){
 			loops_over_gemv_subtensors
@@ -1511,7 +1511,7 @@ inline void ttv(
 
 	if(!is_case<8>(p,q,pia)){
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
 		mtv(execution_policy::par_blas, q, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
 		return;
 	}
@@ -1574,7 +1574,7 @@ inline void ttv(
     auto is_cm = pib[0] == 1;
 
     set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= cores);
+    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
     
     if(!is_case<8>(p,q,pia)){
         if(is_cm)
