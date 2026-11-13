@@ -321,8 +321,8 @@ struct config
 /* @brief Decides the case once and describes the eighth case as outer * inner equal gemv calls
  *
  * Cases 1 to 7 need one call over the whole tensor.
- * In case 8 the first fusion_level modes of the layout form the rows of the gemv matrix.
- * Level 1 gives slices, level mh-1 with mh = pi^{-1}(m) gives the largest subtensors, level 0 stands for mh-1.
+ * In case 8 the first fused_modes modes of the layout form the rows of the gemv matrix.
+ * 1 gives slices, mh-1 with mh = pi^{-1}(m) the largest subtensors, and 0 stands for mh-1.
  * The remaining modes form two contiguous blocks, inner between the fused modes and m and outer after m.
  * Call i therefore starts at a + (i / inner) * outer stride + (i % inner) * inner stride, and C without mode m alike.
  */
@@ -332,7 +332,7 @@ public:
   static constexpr unsigned slices = 1u, subtensors = 0u;
 
   template<class size_t>
-  plan(unsigned fusion_level, kernel k, unsigned m, unsigned p,
+  plan(unsigned fused_modes, kernel k, unsigned m, unsigned p,
        size_t const*const na, size_t const*const wa, size_t const*const pia,
        size_t const*const nb,
        size_t const*const nc, size_t const*const wc, size_t const*const pic)
@@ -349,9 +349,9 @@ public:
     cols_ = na[m-1];
     ld_   = wa[m-1];
 
-    auto const r = fusion_level == 0u ? mh-1 : fusion_level;
+    auto const r = fused_modes == 0u ? mh-1 : fused_modes;
     if(r >= mh)
-      throw std::runtime_error("Error in tlib::ttv: the fusion level must lie between 1 and pi^{-1}(m)-1.");
+      throw std::runtime_error("Error in tlib::ttv: the number of fused modes must lie between 1 and pi^{-1}(m)-1.");
 
     rows_  = product(na, pia, 1, r+1);
 
@@ -472,9 +472,9 @@ inline void execute(plan const& pl, config const& cf, value_t const*const a, val
 }
 
 
-/* @brief Maps the tags of the old interface to a fusion level, a kernel and a configuration */
+/* @brief Maps the tags of the old interface to a number of fused modes, a kernel and a configuration */
 template<class slicing_t>
-constexpr unsigned fusion_level_of(slicing_t)
+constexpr unsigned fused_modes_of(slicing_t)
 {
   return std::is_same_v<slicing_t, slicing_policy::subtensor_t> ? plan::subtensors : plan::slices;
 }
@@ -527,7 +527,7 @@ inline void ttv(execution_t ep, slicing_t sp, fusion_t fp,
                 value_t const*const b, size_t const*const nb,
                 value_t      *const c, size_t const*const nc, size_t const*const wc, size_t const*const pic )
 {
-  auto const pl = plan(fusion_level_of(sp), kernel_of(ep), m, p, na, wa, pia, nb, nc, wc, pic);
+  auto const pl = plan(fused_modes_of(sp), kernel_of(ep), m, p, na, wa, pia, nb, nc, wc, pic);
   execute(pl, config_of(ep, fp, pl), a, b, c);
 }
 
@@ -539,7 +539,7 @@ inline void ttv(execution_policy::parallel_loop_blas_t ep, slicing_t sp, fusion_
                 value_t const*const b, size_t const*const nb,
                 value_t      *const c, size_t const*const nc, size_t const*const wc, size_t const*const pic )
 {
-  auto const pl = plan(fusion_level_of(sp), kernel_of(ep), m, p, na, wa, pia, nb, nc, wc, pic);
+  auto const pl = plan(fused_modes_of(sp), kernel_of(ep), m, p, na, wa, pia, nb, nc, wc, pic);
   execute(pl, config_of(ep, fp, pl, loop_threads), a, b, c);
 }
 

@@ -196,9 +196,9 @@ inline void check_tensor_times_vector(const size_type init, const size_type step
 }
 
 
-// runs every valid fusion level with both kernels and every configuration through plan and execute and checks C
+// runs every valid number of fused modes with both kernels and every configuration through plan and execute and checks C
 template<class value_type, class size_type, unsigned rank>
-inline void check_fusion_levels(const size_type init, const size_type steps)
+inline void check_fused_modes(const size_type init, const size_type steps)
 {
 	auto const shapes  = tlib::gtest::generate_shapes      <size_type,rank> (std::vector<size_type>(rank,init),std::vector<size_type>(rank,steps));
 	auto const layouts = tlib::gtest::generate_permutations<size_type,rank> ();
@@ -227,16 +227,16 @@ inline void check_fusion_levels(const size_type init, const size_type steps)
 				auto const wc  = detail::generate_strides      (nc ,pic);
 				auto const nq  = na[q-1];
 				auto const qh  = detail::inverse_mode(pia.begin(),pia.end(),q);
-				auto const levels = detail::is_case<8>(rank,q,pia.data()) ? qh-1 : 1u;
+				auto const max_fused = detail::is_case<8>(rank,q,pia.data()) ? qh-1 : 1u;
 				auto const compute_element = [nq](size_type i){return (nq*nq*(2ul*i-1ul)+nq)/2ul;};
 
 				for(auto k : {detail::kernel::blas, detail::kernel::own})
-				for(auto level = 1u; level <= levels; ++level)
+				for(auto fused = 1u; fused <= max_fused; ++fused)
 				for(auto const& cf : configs){
 					auto c = std::vector<value_type>(std::accumulate(nc.begin(),nc.end(), 1ul, std::multiplies<size_type>()));
-					auto const pl = detail::plan(level, k, unsigned(q), rank, na.data(), wa.data(), pia.data(), nb.data(), nc.data(), wc.data(), pic.data());
+					auto const pl = detail::plan(fused, k, unsigned(q), rank, na.data(), wa.data(), pia.data(), nb.data(), nc.data(), wc.data(), pic.data());
 					detail::execute(pl, cf, a.data(), b.data(), c.data());
-					SCOPED_TRACE("q=" + std::to_string(q) + " level=" + std::to_string(level) + " loop=" + std::to_string(cf.loop_threads) + " blas=" + std::to_string(cf.blas_threads));
+					SCOPED_TRACE("q=" + std::to_string(q) + " fused=" + std::to_string(fused) + " loop=" + std::to_string(cf.loop_threads) + " blas=" + std::to_string(cf.blas_threads));
 					ttv_check_recursive(size_type(rank-1), size_type(qh), size_type(0), c, nc, wc, pic, compute_element);
 				}
 			}
@@ -244,21 +244,21 @@ inline void check_fusion_levels(const size_type init, const size_type steps)
 	}
 }
 
-TEST(TensorTimesVector, EveryFusionLevel)
+TEST(TensorTimesVector, EveryNumberOfFusedModes)
 {
-	check_fusion_levels<double,std::size_t,3u>(2u,3);
-	check_fusion_levels<double,std::size_t,4u>(2u,2);
-	check_fusion_levels<double,std::size_t,5u>(2u,1);
+	check_fused_modes<double,std::size_t,3u>(2u,3);
+	check_fused_modes<double,std::size_t,4u>(2u,2);
+	check_fused_modes<double,std::size_t,5u>(2u,1);
 }
 
-TEST(TensorTimesVector, FusionLevelGivesCallsAndRows)
+TEST(TensorTimesVector, FusedModesGiveCallsAndRows)
 {
-	// na = (4,3,5,2), m = 3, first-order layout: mh = 3, so levels 1 and 2 are valid
+	// na = (4,3,5,2), m = 3, first-order layout: mh = 3, so 1 and 2 fused modes are valid
 	auto const na  = std::vector<std::size_t>{4,3,5,2}, pia = std::vector<std::size_t>{1,2,3,4};
 	auto const nb  = std::vector<std::size_t>{5};
 	auto const pic = detail::generate_output_layout(pia,3ul), nc = detail::generate_output_shape(na,3ul);
 	auto const wa  = detail::generate_strides(na,pia), wc = detail::generate_strides(nc,pic);
-	auto const plan = [&](unsigned level){ return detail::plan(level, detail::kernel::blas, 3u, 4u, na.data(), wa.data(), pia.data(), nb.data(), nc.data(), wc.data(), pic.data()); };
+	auto const plan = [&](unsigned fused){ return detail::plan(fused, detail::kernel::blas, 3u, 4u, na.data(), wa.data(), pia.data(), nb.data(), nc.data(), wc.data(), pic.data()); };
 	EXPECT_EQ(plan(1u).calls(), 6u);
 	EXPECT_EQ(plan(1u).rows(), 4u);
 	EXPECT_EQ(plan(2u).calls(), 2u);
