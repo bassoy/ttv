@@ -62,17 +62,26 @@
 
 namespace tlib::ttv::detail{
 
-/** \brief Returns the number of physical cores in the affinity mask of the process */
+/** \brief Returns the number of physical cores that the process may use
+ *
+ * With OMP_PROC_BIND the OpenMP runtime binds the main thread to its place, libgomp even before main.
+ * The mask of the main thread then shows one place only, so the CPUs come from all places if there are any.
+ */
 static inline unsigned get_number_cores()
 {
-    auto cpus = std::vector<int>{};
+    auto cpus = std::set<int>{};
+    for(int p = 0; p < omp_get_num_places(); ++p){
+        auto ids = std::vector<int>(std::size_t(omp_get_place_num_procs(p)));
+        omp_get_place_proc_ids(p, ids.data());
+        cpus.insert(ids.begin(), ids.end());
+    }
 #ifdef __linux__
     auto mask = cpu_set_t{};
     CPU_ZERO(&mask);
-    if(sched_getaffinity(0, sizeof(mask), &mask) == 0)
+    if(cpus.empty() && sched_getaffinity(0, sizeof(mask), &mask) == 0)
         for(int i = 0; i < CPU_SETSIZE; ++i)
             if(CPU_ISSET(i, &mask))
-                cpus.push_back(i);
+                cpus.insert(i);
 #endif
 
     auto cores = std::set<std::pair<int,int>>{};

@@ -19,6 +19,8 @@
 #include <gtest/gtest.h>
 #include "gtest_aux.h"
 
+#include <set>
+#include <string>
 #include <vector>
 #include <numeric>
 
@@ -557,13 +559,23 @@ TEST(SplitThreads, InnerBlasThreadsDoNotLeakIntoLoopThreads)
 #endif
 
 #ifdef __linux__
-TEST(SplitThreads, CoresWithinAffinityMask)
+// With OMP_PROC_BIND the mask of the main thread shows one place only, the cores must still cover all places
+TEST(SplitThreads, CoresWithinProcessCpus)
 {
+	auto cpus = std::set<int>{};
+	for(int p = 0; p < omp_get_num_places(); ++p){
+		auto ids = std::vector<int>(std::size_t(omp_get_place_num_procs(p)));
+		omp_get_place_proc_ids(p, ids.data());
+		cpus.insert(ids.begin(), ids.end());
+	}
 	auto mask = cpu_set_t{};
 	CPU_ZERO(&mask);
 	ASSERT_EQ(sched_getaffinity(0, sizeof(mask), &mask), 0);
+	auto const limit = cpus.empty() ? unsigned(CPU_COUNT(&mask)) : unsigned(cpus.size());
 	auto const cores = detail::get_number_cores();
 	EXPECT_GE(cores, 1u);
-	EXPECT_LE(cores, unsigned(CPU_COUNT(&mask)));
+	EXPECT_LE(cores, limit);
+	if(auto const places = std::getenv("OMP_PLACES"); places && std::string(places) == "cores")
+		EXPECT_EQ(cores, unsigned(omp_get_num_places()));
 }
 #endif
