@@ -318,9 +318,11 @@ struct config
 };
 
 
-/* @brief Decides the case once and describes the eighth case as outer * inner equal gemv calls
+/* @brief Decides the case once and describes the work as outer * inner gemv calls
  *
  * Cases 1 to 7 need one call over the whole tensor.
+ * Cases 6 and 7 can split it into chunks calls over the nn = n_1 * ... * n_p / n_m rows of the matrix.
+ * Chunk i covers [i*nn/chunks, (i+1)*nn/chunks), so the chunks differ by at most one row.
  * In case 8 the first fused_modes modes of the layout form the rows of the gemv matrix.
  * 1 gives slices, mh-1 with mh = pi^{-1}(m) the largest subtensors, and 0 stands for mh-1.
  * The remaining modes form two contiguous blocks, inner between the fused modes and m and outer after m.
@@ -335,18 +337,34 @@ public:
   plan(unsigned fused_modes, kernel k, unsigned m, unsigned p,
        size_t const*const na, size_t const*const wa, size_t const*const pia,
        size_t const*const nb,
-       size_t const*const nc, size_t const*const wc, size_t const*const pic)
+       size_t const*const nc, size_t const*const wc, size_t const*const pic, unsigned chunks = 1u)
     : m_(m), p_(p)
     , na_(na,na+p), wa_(wa,wa+p), pia_(pia,pia+p), nb_(nb,nb+1)
     , nc_(nc,nc+p-1), wc_(wc,wc+p-1), pic_(pic,pic+p-1)
     , kernel_(k)
   {
+    cols_ = na[m-1];
+
+    auto const case67 = is_case<6>(p,m,pia) || is_case<7>(p,m,pia);
+    if(chunks == 0u || (chunks > 1u && !case67))
+      throw std::runtime_error("Error in tlib::ttv: chunks must be at least 1 and may exceed 1 only in cases 6 and 7.");
+
+    if(case67 && chunks > 1u){
+      nn_ = std::accumulate(na, na+p, std::size_t{1}, std::multiplies<>()) / cols_;
+      if(chunks > nn_)
+        throw std::runtime_error("Error in tlib::ttv: more chunks than rows to split.");
+      single_ = false;
+      first_  = is_case<6>(p,m,pia);
+      chunks_ = chunks;
+      outer_  = chunks;
+      return;
+    }
+
     if(!is_case<8>(p,m,pia))
       return;
 
     single_ = false;
     auto const mh = compute_inverse_pia_m(pia, pic, p, m); // also checks the layout of C
-    cols_ = na[m-1];
     ld_   = wa[m-1];
 
     auto const r = fused_modes == 0u ? mh-1 : fused_modes;
@@ -394,6 +412,15 @@ public:
   template<class value_t>
   void run_call(std::size_t i, value_t const*const a, value_t const*const b, value_t *const c) const
   {
+    if(chunks_ > 1u){
+      auto const j = i*nn_/chunks_, n = (i+1)*nn_/chunks_ - j;
+      auto const own = kernel_ == kernel::own;
+      if(first_ && own)  gemv_row     (a+j*cols_, b, c+j, n, cols_, cols_);   // A(nn,nm) row-major
+      else if(first_)    gemv_row_blas(a+j*cols_, b, c+j, n, cols_, cols_);
+      else if(own)       gemv_col     (a+j,       b, c+j, n, cols_, nn_);     // A(nn,nm) column-major
+      else               gemv_col_blas(a+j,       b, c+j, n, cols_, nn_);
+      return;
+    }
     auto const k = i / inner_, j = i % inner_;
     auto const*const aa = a + k*wao_ + j*wai_;
     auto      *const cc = c + k*wco_ + j*wci_;
@@ -407,6 +434,8 @@ private:
   kernel kernel_;
   bool single_ = true;
   std::size_t rows_ = 0, cols_ = 0, ld_ = 0;
+  std::size_t nn_ = 0, chunks_ = 1;   // cases 6 and 7
+  bool first_ = false;                // m = pi_1 (case 6), otherwise m = pi_p (case 7)
   std::size_t outer_ = 1, inner_ = 1;
   std::size_t wao_ = 0, wco_ = 0, wai_ = 0, wci_ = 0;
 };

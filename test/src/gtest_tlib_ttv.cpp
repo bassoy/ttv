@@ -268,6 +268,78 @@ TEST(TensorTimesVector, FusedModesGiveCallsAndRows)
 }
 
 
+// splits the one gemv of cases 6 and 7 into chunks with both kernels and every configuration and checks C
+template<class value_type, class size_type, unsigned rank>
+inline void check_chunks(const size_type init, const size_type steps)
+{
+	auto const shapes  = tlib::gtest::generate_shapes      <size_type,rank> (std::vector<size_type>(rank,init),std::vector<size_type>(rank,steps));
+	auto const layouts = tlib::gtest::generate_permutations<size_type,rank> ();
+	auto const cores   = detail::get_number_cores();
+
+	auto configs = std::vector<detail::config>{
+		{1u, 1u, detail::schedule::sequential},
+		{cores, 1u, detail::schedule::loop},
+		{cores, 1u, detail::schedule::task}};
+	if(cores >= 2u)
+		configs.push_back({cores/2u, 2u, detail::schedule::loop});
+
+	for(auto const& na : shapes){
+		auto a = std::vector<value_type>(std::accumulate(na.begin(),na.end(), 1ul, std::multiplies<size_type>()));
+		for(auto const& pia : layouts){
+			auto const wa = detail::generate_strides(na,pia);
+			for(auto q = 1ul; q <= rank; ++q){
+				if(!detail::is_case<6>(rank,q,pia.data()) && !detail::is_case<7>(rank,q,pia.data()))
+					continue;
+				ttv_init(q,a,na,wa,pia);
+				auto const b   = std::vector(na[q-1],value_type{1});
+				auto const nb  = std::vector<size_type>{b.size()};
+				auto const pic = detail::generate_output_layout(pia,q);
+				auto const nc  = detail::generate_output_shape (na ,q);
+				auto const wc  = detail::generate_strides      (nc ,pic);
+				auto const nq  = na[q-1];
+				auto const qh  = detail::inverse_mode(pia.begin(),pia.end(),q);
+				auto const nn  = unsigned(a.size() / nq);
+				auto const compute_element = [nq](size_type i){return (nq*nq*(2ul*i-1ul)+nq)/2ul;};
+
+				for(auto k : {detail::kernel::blas, detail::kernel::own})
+				for(auto chunks : {1u, 2u, 3u, nn})
+				for(auto const& cf : configs){
+					if(chunks > nn) continue;
+					auto c = std::vector<value_type>(std::accumulate(nc.begin(),nc.end(), 1ul, std::multiplies<size_type>()));
+					auto const pl = detail::plan(detail::plan::slices, k, unsigned(q), rank, na.data(), wa.data(), pia.data(), nb.data(), nc.data(), wc.data(), pic.data(), chunks);
+					EXPECT_EQ(pl.calls(), chunks);
+					detail::execute(pl, cf, a.data(), b.data(), c.data());
+					SCOPED_TRACE("q=" + std::to_string(q) + " chunks=" + std::to_string(chunks) + " loop=" + std::to_string(cf.loop_threads) + " blas=" + std::to_string(cf.blas_threads));
+					ttv_check_recursive(size_type(rank-1), size_type(qh), size_type(0), c, nc, wc, pic, compute_element);
+				}
+			}
+		}
+	}
+}
+
+TEST(TensorTimesVector, ChunksOfCases6And7)
+{
+	check_chunks<double,std::size_t,3u>(2u,3);
+	check_chunks<double,std::size_t,4u>(2u,2);
+}
+
+TEST(TensorTimesVector, InvalidChunksThrow)
+{
+	auto const na  = std::vector<std::size_t>{4,3,5,2}, pia = std::vector<std::size_t>{1,2,3,4};
+	auto const wa  = detail::generate_strides(na,pia);
+	auto const plan = [&](std::size_t m, unsigned chunks){
+		auto const nb  = std::vector<std::size_t>{na[m-1]};
+		auto const pic = detail::generate_output_layout(pia,m), nc = detail::generate_output_shape(na,m);
+		auto const wc  = detail::generate_strides(nc,pic);
+		return detail::plan(1u, detail::kernel::blas, unsigned(m), 4u, na.data(), wa.data(), pia.data(), nb.data(), nc.data(), wc.data(), pic.data(), chunks);
+	};
+	EXPECT_NO_THROW(plan(1ul, 30u));               // m = 1 = pi_1, case 6 with nn = 30
+	EXPECT_THROW(plan(1ul, 31u), std::runtime_error);
+	EXPECT_THROW(plan(1ul, 0u), std::runtime_error);
+	EXPECT_THROW(plan(3ul, 2u), std::runtime_error); // case 8
+}
+
+
 TEST(TensorTimesVector, SequentialSubtensorNone)
 {
 	using value_type       = double;
