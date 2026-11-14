@@ -211,8 +211,15 @@ inline void check_fused_modes(const size_type init, const size_type steps)
 		{cores, 1u, detail::schedule::loop, false},
 		{cores, 1u, detail::schedule::taskloop},
 		{cores, 1u, detail::schedule::task}};
-	if(cores >= 2u)
+	if(cores >= 2u){
 		configs.push_back({cores/2u, 2u, detail::schedule::loop});
+		// fewer threads than cores on the first cores
+		configs.push_back({1u, cores/2u, detail::schedule::sequential, true, detail::placement::compact});
+		configs.push_back({cores/2u, 1u, detail::schedule::loop, true, detail::placement::compact});
+		configs.push_back({1u, 1u, detail::schedule::sequential, true, detail::placement::compact});
+	}
+	if(cores >= 4u)
+		configs.push_back({cores/4u, 2u, detail::schedule::loop, true, detail::placement::compact});
 
 	for(auto const& na : shapes){
 		auto a = std::vector<value_type>(std::accumulate(na.begin(),na.end(), 1ul, std::multiplies<size_type>()));
@@ -280,8 +287,15 @@ inline void check_chunks(const size_type init, const size_type steps)
 		{1u, 1u, detail::schedule::sequential},
 		{cores, 1u, detail::schedule::loop},
 		{cores, 1u, detail::schedule::task}};
-	if(cores >= 2u)
+	if(cores >= 2u){
 		configs.push_back({cores/2u, 2u, detail::schedule::loop});
+		// fewer threads than cores on the first cores
+		configs.push_back({1u, cores/2u, detail::schedule::sequential, true, detail::placement::compact});
+		configs.push_back({cores/2u, 1u, detail::schedule::loop, true, detail::placement::compact});
+		configs.push_back({1u, 1u, detail::schedule::sequential, true, detail::placement::compact});
+	}
+	if(cores >= 4u)
+		configs.push_back({cores/4u, 2u, detail::schedule::loop, true, detail::placement::compact});
 
 	for(auto const& na : shapes){
 		auto a = std::vector<value_type>(std::accumulate(na.begin(),na.end(), 1ul, std::multiplies<size_type>()));

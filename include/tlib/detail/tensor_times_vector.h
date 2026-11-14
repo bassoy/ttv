@@ -200,15 +200,15 @@ inline thread_split split_threads(unsigned loop_threads, std::size_t iterations)
   return {loop_threads, std::max(1u, cores/loop_threads)};
 }
 
-/** \brief Enables nested parallelism and disables MKL dynamic threads until destruction */
+/** \brief Enables nested parallelism with at least levels active levels and disables MKL dynamic threads until destruction */
 class nested_parallelism
 {
 public:
-  nested_parallelism()
+  explicit nested_parallelism(int levels = 2)
   {
 #ifdef _OPENMP
     levels_ = omp_get_max_active_levels();
-    omp_set_max_active_levels(std::max(levels_, 2));
+    omp_set_max_active_levels(std::max(levels_, levels));
 #endif
 #ifdef USE_MKL
     dynamic_ = mkl_get_dynamic();
@@ -304,17 +304,25 @@ enum class kernel { blas, own };
 /* @brief How the loop over the gemv calls runs */
 enum class schedule { sequential, loop, taskloop, task };
 
-/* @brief Thread split and schedule of a parallel ttv
+/* @brief Where T = loop_threads * blas_threads < cores threads run
+ *
+ * spread  over all cores, so T threads may use several sockets and all their caches
+ * compact on the first cores of the places, so T threads up to the cores of one socket stay on it
+ */
+enum class placement { spread, compact };
+
+/* @brief Thread split, schedule and placement of a parallel ttv
  *
  * loop_threads * blas_threads must not exceed the cores.
  * collapse = false parallelizes only the outer modes after m, the inner modes run inside each iteration.
  */
 struct config
 {
-  unsigned loop_threads = 1u;
-  unsigned blas_threads = 1u;
-  schedule sched        = schedule::sequential;
-  bool     collapse     = true;
+  unsigned  loop_threads = 1u;
+  unsigned  blas_threads = 1u;
+  schedule  sched        = schedule::sequential;
+  bool      collapse     = true;
+  placement place        = placement::spread;
 };
 
 
@@ -441,14 +449,10 @@ private:
 };
 
 
-/* @brief Runs a plan with the threads and the schedule of a configuration */
+/* @brief Runs a plan with the threads and the schedule of a configuration, placed as spread */
 template<class value_t>
-inline void execute(plan const& pl, config const& cf, value_t const*const a, value_t const*const b, value_t *const c)
+inline void execute_spread(plan const& pl, config const& cf, value_t const*const a, value_t const*const b, value_t *const c)
 {
-  static const unsigned cores = get_number_cores();
-  if(cf.loop_threads * cf.blas_threads > cores)
-    throw std::runtime_error("Error in tlib::ttv: loop threads times BLAS threads exceed the cores.");
-
   if(pl.single()){
     pl.run_single(a, b, c, cf.loop_threads * cf.blas_threads);
     return;
@@ -498,6 +502,33 @@ inline void execute(plan const& pl, config const& cf, value_t const*const a, val
       }
     }
   }
+}
+
+
+/* @brief Runs a plan with the threads, the schedule and the placement of a configuration
+ *
+ * compact opens a team of cores/T threads with proc_bind(spread), which gives every member a block of
+ * at least T neighbouring places. Only thread 0 works, so the plan runs inside the first block.
+ * The other members wait at the barrier: letting them sleep would cost a wake-up of about 5 us per call.
+ * One thread runs on the first place either way.
+ */
+template<class value_t>
+inline void execute(plan const& pl, config const& cf, value_t const*const a, value_t const*const b, value_t *const c)
+{
+  static const unsigned cores = get_number_cores();
+  auto const threads = cf.loop_threads * cf.blas_threads;
+  if(threads > cores)
+    throw std::runtime_error("Error in tlib::ttv: loop threads times BLAS threads exceed the cores.");
+
+  if(cf.place == placement::spread || threads == cores || threads == 1u){
+    execute_spread(pl, cf, a, b, c);
+    return;
+  }
+
+  auto const nested = nested_parallelism{3};
+  #pragma omp parallel num_threads(cores/threads) proc_bind(spread)
+  if(omp_get_thread_num() == 0)
+    execute_spread(pl, cf, a, b, c);
 }
 
 
