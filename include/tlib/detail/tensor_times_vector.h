@@ -106,7 +106,13 @@ template<class size_t>
 inline void set_blas_threads(size_t num)
 {
 #ifdef USE_OPENBLAS
+	// OpenBLAS built with OpenMP (openblas_get_parallel() == 2) takes its threads from the OpenMP threads of the
+	// calling thread and overrides openblas_set_num_threads with them, so both are set.
 	openblas_set_num_threads(num);
+#ifdef _OPENMP
+	if(openblas_get_parallel() == 2)
+		omp_set_num_threads(int(num));
+#endif
 #elif defined USE_MKL
 	mkl_set_num_threads(num);
 #elif defined USE_BLIS
@@ -118,6 +124,10 @@ inline void set_blas_threads(size_t num)
 inline int get_blas_threads()
 {
 #ifdef USE_OPENBLAS
+#ifdef _OPENMP
+    if(openblas_get_parallel() == 2)
+        return omp_get_max_threads();
+#endif
     return openblas_get_num_threads();
 #elif defined USE_MKL
     return mkl_get_max_threads();
@@ -150,7 +160,8 @@ inline void set_omp_threads(size_t num)
 
 /** \brief Sets the BLAS threads of a loop thread, MKL and BLIS restore the previous thread-local value at destruction
  *
- * OpenBLAS keeps one global value, which every variant sets again before its first call.
+ * OpenBLAS with pthreads keeps one global value, which every variant sets again before its first call. OpenBLAS
+ * with OpenMP keeps it in the OpenMP threads of the loop thread, which end with the parallel region.
 */
 class inner_blas_threads
 {
