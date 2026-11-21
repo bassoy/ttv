@@ -31,6 +31,40 @@ namespace tlib::ttv::detail {
 
 static inline unsigned get_number_cores();
 
+/* @brief Lets a BLAS call or an own parallel kernel open one team below the level active in the calling thread and
+ * none below that one
+ *
+ * A BLAS may open further teams inside its own whenever OpenMP allows another level: the sgemv of AOCL-BLAS 4.2 does
+ * so for a single edge row of its sgemm, with 6 threads for each BLAS thread. One team below the caller is all a BLAS
+ * or an own kernel needs, and a BLAS set to one thread opens none. The limit counts from omp_get_active_level(), so it
+ * holds in every policy, inside a parallel region of the caller and whatever max-active-levels the caller set. The
+ * destructor restores the value of the calling task.
+*/
+class blas_levels
+{
+public:
+    blas_levels()
+    {
+#ifdef _OPENMP
+        levels_ = omp_get_max_active_levels();
+        omp_set_max_active_levels(omp_get_active_level() + 1);
+#endif
+    }
+
+    ~blas_levels()
+    {
+#ifdef _OPENMP
+        omp_set_max_active_levels(levels_);
+#endif
+    }
+
+    blas_levels(blas_levels const&) = delete;
+    blas_levels& operator=(blas_levels const&) = delete;
+
+private:
+    [[maybe_unused]] int levels_ = 0;
+};
+
 /** \brief computes 2d-slice-times-vector
  *
  * a is a 2d-slice (M x N) i.e. (nn x na_m) where every ROW is CONTIGUOUSLY stored in memory.
@@ -78,6 +112,7 @@ void gemv_row_parallel(
 		size_t const N,
 		size_t const lda)
 {
+    auto const levels = blas_levels{};
     static const unsigned cores = get_number_cores();
     #pragma omp parallel for schedule(static) num_threads(cores) proc_bind(spread)
     for(unsigned i = 0; i < M; ++i){
@@ -138,6 +173,7 @@ void gemv_col_parallel(
 		size_t const N,
 		size_t const lda)
 {
+    auto const levels = blas_levels{};
     constexpr auto MB = 32;
     const unsigned m = M/MB;
     const unsigned MBmod = M%MB;
@@ -195,6 +231,7 @@ inline void gemv_col_blas(
 		size_t const N,
 		size_t const lda)
 {
+    auto const levels = blas_levels{};
 #if defined USE_MKL
     const MKL_INT MM = M;
     const MKL_INT NN = N;
@@ -237,6 +274,7 @@ inline void gemv_row_blas(
 		size_t const N, // na_m
 		size_t const lda) // na_m usually as
 {
+    auto const levels = blas_levels{};
 #if defined USE_MKL
     const MKL_INT MM = M;
     const MKL_INT NN = N;
@@ -284,6 +322,7 @@ inline void dot_parallel(
 	value_t      *const __restrict c,
 	size_t const M) // nn
 {
+    auto const levels = blas_levels{};
     static const unsigned cores = get_number_cores();
     
 	auto sum = value_t{};

@@ -180,3 +180,84 @@ TEST(MatrixTimesVector, GemvBLAS)
 }
 
 
+
+
+#ifdef _OPENMP
+// A BLAS call or an own kernel may open one team below the active level and that team none; otherwise the sgemv of
+// AOCL-BLAS 4.2 opens teams of its own inside the team of its sgemm. libgomp reads a large limit back as 255, so the
+// tests compare with the value read back.
+TEST(BlasLevels, OneTeamBelowTheActiveLevel)
+{
+	auto const saved = omp_get_max_active_levels();
+	omp_set_max_active_levels(8);
+	auto const set = omp_get_max_active_levels();
+	auto inner = 0, nested = 0;
+	{
+		auto const levels = tlib::ttv::detail::blas_levels{};
+		EXPECT_EQ(omp_get_max_active_levels(), omp_get_active_level() + 1);
+		#pragma omp parallel num_threads(2)
+		if(omp_get_thread_num() == 0){
+			inner = omp_get_num_threads();
+			#pragma omp parallel num_threads(2)
+			if(omp_get_thread_num() == 0)
+				nested = omp_get_num_threads();
+		}
+	}
+	EXPECT_EQ(inner, 2);
+	EXPECT_EQ(nested, 1);
+	EXPECT_EQ(omp_get_max_active_levels(), set);
+	omp_set_max_active_levels(saved);
+}
+
+// Inside a parallel region of the caller the limit counts from the active level of each thread
+TEST(BlasLevels, CountFromTheActiveLevel)
+{
+	auto const saved = omp_get_max_active_levels();
+	omp_set_max_active_levels(8);
+	auto const set = omp_get_max_active_levels();
+	int inner[2] = {}, nested[2] = {}, restored[2] = {};
+	#pragma omp parallel num_threads(2)
+	{
+		auto const t = omp_get_thread_num();
+		{
+			auto const levels = tlib::ttv::detail::blas_levels{};
+			#pragma omp parallel num_threads(2)
+			if(omp_get_thread_num() == 0){
+				inner[t] = omp_get_num_threads();
+				#pragma omp parallel num_threads(2)
+				if(omp_get_thread_num() == 0)
+					nested[t] = omp_get_num_threads();
+			}
+		}
+		restored[t] = omp_get_max_active_levels();
+	}
+	for(auto t : {0, 1}){
+		EXPECT_EQ(inner[t], 2);
+		EXPECT_EQ(nested[t], 1);
+		EXPECT_EQ(restored[t], set);
+	}
+	omp_set_max_active_levels(saved);
+}
+
+// The BLAS calls and the own kernels leave the limit of the caller as they found it
+TEST(BlasLevels, KernelsRestoreTheLimit)
+{
+	auto const saved = omp_get_max_active_levels();
+	omp_set_max_active_levels(8);
+	auto const set = omp_get_max_active_levels();
+	auto a = std::vector<double>(4, 1.0), b = std::vector<double>(2, 1.0), c = std::vector<double>(2, 0.0);
+	auto const n = std::size_t{2};
+	namespace d = tlib::ttv::detail;
+	for(auto const& f : {d::gemv_row_parallel<double, std::size_t>, d::gemv_col_parallel<double, std::size_t>,
+	                     d::gemv_row_blas<double, std::size_t>, d::gemv_col_blas<double, std::size_t>}){
+		std::fill(c.begin(), c.end(), 0.0);
+		f(a.data(), b.data(), c.data(), n, n, n);
+		EXPECT_EQ(c[0], 2.0);
+		EXPECT_EQ(omp_get_max_active_levels(), set);
+	}
+	d::dot_parallel(a.data(), b.data(), c.data(), n);
+	EXPECT_EQ(c[0], 2.0);
+	EXPECT_EQ(omp_get_max_active_levels(), set);
+	omp_set_max_active_levels(saved);
+}
+#endif
