@@ -154,7 +154,8 @@ void gemv_row_parallel(
  *
  * b is a vector or fiber and should point to a contiguously stored memory region of length na_m
  *
- * c is a vector or fiber of length M. The kernel sets c to zero first, so it overwrites c as a BLAS with beta = 0 does.
+ * c is a vector or fiber of length M. The first column is stored into c and the others are added, so the kernel overwrites c
+ * as a BLAS with beta = 0 does, without an extra pass over c.
  *
 */
 template<class value_t, class size_t>
@@ -166,10 +167,20 @@ inline void gemv_col(
 		size_t const N, // na_m
 		size_t const lda) // wa_m
 {
-    for(std::size_t j = 0; j < M; ++j)
-        c[j] = value_t{};
+    if(N == 0u){
+        for(std::size_t j = 0; j < M; ++j)
+            c[j] = value_t{};
+        return;
+    }
 
-    for(std::size_t i = 0; i < N; ++i){
+    {
+        const auto bb = b[0];
+        #pragma omp simd
+        for(std::size_t j = 0; j < M; ++j)
+            c[j] = a[j] * bb;
+    }
+
+    for(std::size_t i = 1; i < N; ++i){
         auto const*const __restrict a0 = a+i*lda;
         auto      *const __restrict c0 = c;
         const auto bb = b[i];
