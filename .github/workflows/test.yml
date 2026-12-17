@@ -3,7 +3,8 @@ name: "Linux"
 on:
   push:
     branches:
-      - master  # Adjust this to your main branch name
+      - '**'
+  pull_request:
 
 jobs:
   build:
@@ -11,8 +12,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+    # the job builds the commit that was pushed, not a fresh clone of origin
     - name: Checkout Repository
-      uses: actions/checkout@v2
+      uses: actions/checkout@v4
 
     - name: Setup C++ Environment
       run: |
@@ -33,32 +35,27 @@ jobs:
         cmake .. -DBUILD_GMOCK=OFF
         make -j && sudo make install
       
-    - name: Git Clone TTV Repo
-      run: |
-        cd ${GITHUB_WORKSPACE}
-        git clone https://github.com/bassoy/ttv.git
-
     - name: Build and Run Tests (Intel MKL)
       run: |
-        cd ttv/test
+        cd test
         make clean && make -j BLAS_FLAG=MKL
         ./bin/main
 
     - name: Build and Run Tests (OpenBLAS)
       run: |
-        cd ttv/test
+        cd test
         make clean && make -j BLAS_FLAG=OPENBLAS
         ./bin/main
 
 #    - name: Build and Run Tests (BLIS)
 #      run: |
-#        cd ttv/test
+#        cd test
 #        make clean && make -j BLAS_FLAG=BLIS
 #        ./bin/main
         
     - name: Build and Run Python Wrapper Tests (OpenBLAS)
       run: |
-        cd ttv/ttvpy
+        cd ttvpy
         virtualenv ~/env-ttv
         source ~/env-ttv/bin/activate
         pip install -e .

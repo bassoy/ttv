@@ -16,6 +16,8 @@
 */
 
 #include <gtest/gtest.h>
+#include <cmath>
+#include <limits>
 #include <vector>
 #include <algorithm>
 #include <functional>
@@ -129,6 +131,11 @@ TEST(MatrixTimesVector, GemvParallel)
 {
 	using value_type = double;
 	using size_type = std::size_t;
+
+	// the parallel kernels run on the requested number of threads
+	auto const threads = 3u;
+	auto const par_col = [threads](auto a, auto b, auto c, auto M, auto N, auto lda){ tlib::ttv::detail::gemv_col_parallel(a,b,c,M,N,lda,threads); };
+	auto const par_row = [threads](auto a, auto b, auto c, auto M, auto N, auto lda){ tlib::ttv::detail::gemv_row_parallel(a,b,c,M,N,lda,threads); };
 	
 	const auto start = std::vector<size_type>(2u,2u);
 	/* const auto steps =std::vector<size_type>(2u,8u); */
@@ -144,11 +151,11 @@ TEST(MatrixTimesVector, GemvParallel)
 		
 		auto cm = std::vector<size_type>{1,2}; // column-major
 		check_mtv_init(a,na,cm);		
-		check_mtv_help(tlib::ttv::detail::gemv_col_parallel<value_type,size_type>,a,b,cm,na);		
+		check_mtv_help(par_col,a,b,cm,na);		
 		
 		auto rm = std::vector<size_type>{2,1}; // row-major		
 		check_mtv_init(a,na,rm);
-		check_mtv_help(tlib::ttv::detail::gemv_row_parallel<value_type,size_type>,a,b,rm,na);
+		check_mtv_help(par_row,a,b,rm,na);
 	}
 }
 
@@ -248,16 +255,76 @@ TEST(BlasLevels, KernelsRestoreTheLimit)
 	auto a = std::vector<double>(4, 1.0), b = std::vector<double>(2, 1.0), c = std::vector<double>(2, 0.0);
 	auto const n = std::size_t{2};
 	namespace d = tlib::ttv::detail;
-	for(auto const& f : {d::gemv_row_parallel<double, std::size_t>, d::gemv_col_parallel<double, std::size_t>,
-	                     d::gemv_row_blas<double, std::size_t>, d::gemv_col_blas<double, std::size_t>}){
+	using fn = void(*)(double const*, double const*, double*, std::size_t, std::size_t, std::size_t);
+	auto const par_row = [](double const* a, double const* b, double* c, std::size_t M, std::size_t N, std::size_t l){ d::gemv_row_parallel(a,b,c,M,N,l,2u); };
+	auto const par_col = [](double const* a, double const* b, double* c, std::size_t M, std::size_t N, std::size_t l){ d::gemv_col_parallel(a,b,c,M,N,l,2u); };
+	for(auto const f : {fn(par_row), fn(par_col), fn(d::gemv_row_blas<double, std::size_t>), fn(d::gemv_col_blas<double, std::size_t>)}){
 		std::fill(c.begin(), c.end(), 0.0);
 		f(a.data(), b.data(), c.data(), n, n, n);
 		EXPECT_EQ(c[0], 2.0);
 		EXPECT_EQ(omp_get_max_active_levels(), set);
 	}
-	d::dot_parallel(a.data(), b.data(), c.data(), n);
+	d::dot_parallel(a.data(), b.data(), c.data(), n, 2u);
 	EXPECT_EQ(c[0], 2.0);
 	EXPECT_EQ(omp_get_max_active_levels(), set);
 	omp_set_max_active_levels(saved);
 }
 #endif
+
+
+// Every kernel overwrites c, as a BLAS with beta = 0 does: a NaN in c must not reach the result
+TEST(MatrixTimesVector, KernelsOverwriteC)
+{
+	namespace d = tlib::ttv::detail;
+	auto const nan = std::numeric_limits<double>::quiet_NaN();
+	// 70 rows reach two blocks of 32 and a rest, 9 columns
+	auto const M = std::size_t{70}, N = std::size_t{9};
+	auto a = std::vector<double>(M*N);
+	auto b = std::vector<double>(N);
+	for(auto i = 0ul; i < a.size(); ++i) a[i] = double(i%13) - 5.0;
+	for(auto i = 0ul; i < b.size(); ++i) b[i] = double(i) + 1.0;   // distinct values
+
+	auto expected_col = std::vector<double>(M, 0.0), expected_row = std::vector<double>(N, 0.0);
+	for(auto j = 0ul; j < N; ++j)
+		for(auto i = 0ul; i < M; ++i)
+			expected_col[i] += a[i+j*M]*b[j];
+	auto const bm = std::vector<double>(M, 1.0);
+	for(auto i = 0ul; i < N; ++i)
+		for(auto j = 0ul; j < M; ++j)
+			expected_row[i] += a[j+i*M]*bm[j];
+
+	auto const check_col = [&](auto const& f){
+		auto c = std::vector<double>(M, nan);
+		f(a.data(), b.data(), c.data(), M, N, M);
+		for(auto i = 0ul; i < M; ++i) EXPECT_EQ(c[i], expected_col[i]) << i;
+	};
+	check_col([](auto... x){ d::gemv_col(x...); });
+	check_col([](auto... x){ d::gemv_col_parallel(x..., 3u); });
+	check_col([](auto... x){ d::gemv_col_blas(x...); });
+
+	auto const check_row = [&](auto const& f){
+		auto c = std::vector<double>(N, nan);
+		f(a.data(), bm.data(), c.data(), N, M, M);
+		for(auto i = 0ul; i < N; ++i) EXPECT_EQ(c[i], expected_row[i]) << i;
+	};
+	check_row([](auto... x){ d::gemv_row(x...); });
+	check_row([](auto... x){ d::gemv_row_parallel(x..., 3u); });
+	check_row([](auto... x){ d::gemv_row_blas(x...); });
+
+	auto s = nan;
+	d::dot(a.data(), bm.data(), &s, M);
+	EXPECT_FALSE(std::isnan(s));
+	s = nan;
+	d::dot_parallel(a.data(), bm.data(), &s, M, 3u);
+	EXPECT_FALSE(std::isnan(s));
+}
+
+TEST(MatrixTimesVector, BlasIntegerOverflowThrows)
+{
+	if constexpr (sizeof(tlib::ttv::detail::blas_int) == 4){
+		EXPECT_THROW(tlib::ttv::detail::to_blas_int(std::size_t{1} << 32), std::runtime_error);
+		EXPECT_NO_THROW(tlib::ttv::detail::to_blas_int(std::size_t{1} << 20));
+	}
+	else
+		SUCCEED();
+}

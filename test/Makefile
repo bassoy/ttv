@@ -34,6 +34,11 @@ $(TARGET): $(OBJSC)
 build/%.o : src/%.cpp
 	$(CXX) $(CXX_FLAGS) -c $(INCS)  $< -o $@
 
+# speed regression test: runs only with TLIB_SPEED_TEST=1, on a host without foreign load
+.PHONY : speed
+speed: $(TARGET)
+	TLIB_SPEED_TEST=1 ./$(TARGET) --gtest_filter='SpeedRegression.*'
+
 .PHONY : clean
 
 clean:

@@ -18,6 +18,8 @@
 #include <tlib/ttv.h>
 #include <gtest/gtest.h>
 #include "gtest_aux.h"
+#include "ttv_reference.h"
+#include <random>
 
 #include <set>
 #include <string>
@@ -27,183 +29,75 @@
 using namespace tlib::ttv;
 
 
-template<class value_type, class size_type>
-inline void 
-ttv_init_recursive(
-	const size_type r,
-	const size_type q1,
-	size_type j,
-	size_type& k,
-	std::vector<value_type> & a, 
-	std::vector<size_type> const& na, 
-	std::vector<size_type> const& wa, 
-	std::vector<size_type> const& pia)
+
+// Runs one policy on a problem and compares C with the naive loop. C starts as NaN, so every path must overwrite it.
+template<class value_type, class execution_policy, class slicing_policy, class fusion_policy, class ... extra_t>
+inline void run_policy(execution_policy ep, slicing_policy sp, fusion_policy fp, tlib::gtest::ttv_problem<value_type>& pr, extra_t ... extra)
 {
-	if(r==q1)
-		ttv_init_recursive(r-1,q1,j,k, a, na, wa, pia);
-	else if(r>0 && r!=q1)
-		for(auto i = 0ul; i < na[pia[r-1]-1]; ++i, j+=wa[pia[r-1]-1])
-			ttv_init_recursive(r-1,q1,j,k, a, na, wa, pia);
-	else
-		for(auto i = 0ul; i < na[pia[q1-1]-1]; ++i, j+=wa[pia[q1-1]-1])
-			a[j] = ++k;
-}
-
-template<class value_type, class size_type>
-inline void ttv_init(
-	size_type const q,
-	std::vector<value_type> & a, 
-	std::vector<size_type> const& na, 
-	std::vector<size_type> const& wa, 
-	std::vector<size_type> const& pia)
-{
-	assert(na.size() == wa .size());
-	assert(wa.size() == pia.size());
-	
-	const size_type p  = na.size();	
-	assert(p>=2);
-	assert(1<=q && q <= p);
-	
-	const size_type q1 = detail::inverse_mode(pia.begin(), pia.end(), q );
-	assert(1<=q1 && q1 <= p);
-		
-	size_type k = 0ul;
-	
-	ttv_init_recursive(p,q1,0ul,k,a,na,wa,pia);
-}
-
-
-
-template<class value_type, class size_type, class function_type>
-inline void 
-ttv_check_recursive(
-	const size_type r,
-	const size_type q1,
-	size_type j,	
-	std::vector<value_type> const& a, 
-	std::vector<size_type> const& na, 
-	std::vector<size_type> const& wa, 
-	std::vector<size_type> const& pia,
-	function_type compute_element)
-{
-	if(r>0)
-		for(auto i = 0ul; i < na[pia[r-1]-1]; ++i, j+=wa[pia[r-1]-1])
-			ttv_check_recursive(r-1,q1,j, a, na, wa, pia, compute_element);	
-	else	
-		EXPECT_FLOAT_EQ(a[j],compute_element(j+1));
-}
-
-
-
-template<class value_type, class size_type, class execution_policy, class slicing_policy, class fusion_policy, class ... extra_t>
-inline void 
-ttv_check(
-	execution_policy ep, slicing_policy sp, fusion_policy fp,
-	size_type const q, // mode   
-	std::vector<value_type> const& a,
-	std::vector<value_type> const& b,
-	std::vector<size_type> const& na, // shape tuple for a
-	std::vector<size_type> const& wa, // stride tuple for a
-	std::vector<size_type> const& pia, // layout tuple for a
-	extra_t ... extra)
-{
-	assert(na.size() == wa .size());
-	assert(wa.size() == pia.size());
-	
-	const size_type p  = na.size();	
-	
-	assert(1u < p);
-	assert(1u <= q && q <= p);
-	
-	auto const nq = na.at(q-1);
-
-	auto pic = detail::generate_output_layout(pia,q);
-	auto nc  = detail::generate_output_shape (na ,q);	
-	auto wc  = detail::generate_strides      (nc ,pic );
-	
-	auto nb  = std::vector<size_type>{b.size()};
-	
-	auto nnc = std::accumulate(nc.begin(),nc.end(), 1ul, std::multiplies<size_type>());
-	
-	auto c = std::vector(nnc,value_type{});
-	
 	if constexpr (sizeof...(extra) == 0)
-		ttv(ep,sp,fp,  q,p,  a.data(), na.data(), wa.data(), pia.data(), b.data(), nb.data(), c.data(), nc.data(), wc.data(), pic.data());
+		ttv(ep,sp,fp,  pr.q,pr.p,  pr.a(), pr.na.data(), pr.wa.data(), pr.pia.data(), pr.b.data(), pr.nb.data(), pr.c(), pr.nc.data(), pr.wc.data(), pr.pic.data());
 	else
-		detail::ttv(ep,sp,fp,  unsigned(q),unsigned(p), extra...,  a.data(), na.data(), wa.data(), pia.data(), b.data(), nb.data(), c.data(), nc.data(), wc.data(), pic.data());
-	
-	
-//	std::cout <<"c = [ "; std::copy(c.begin(), c.end(), std::ostream_iterator<value_type>(std::cout, " ")); std::cout <<"];" << std::endl;
-	
-	auto compute_element = [nq](size_type i){return (nq*nq*(2ul*i-1ul)+nq)/2ul;};
-	
-	auto q1 = detail::inverse_mode(pia.begin(),pia.end(),q);	
-	assert(2u <= p);
-	assert(1u <= q1 && q1 <= p);
-	
-//	std::cout << "q=" << q << ", q1=" << q1 << std::endl;
-	
-	ttv_check_recursive(p-1, q1, 0ul, c, nc, wc, pic, compute_element) ;
-	
+		detail::ttv(ep,sp,fp,  unsigned(pr.q),unsigned(pr.p), extra...,  pr.a(), pr.na.data(), pr.wa.data(), pr.pia.data(), pr.b.data(), pr.nb.data(), pr.c(), pr.nc.data(), pr.wc.data(), pr.pic.data());
+	tlib::gtest::expect_matches_reference(pr);
 }
 
-
+// every shape, every layout, every mode; each mode of A and C is once complete and once cut
+template<class value_type, class execution_policy, class slicing_policy, class fusion_policy, unsigned rank, class ... extra_t>
+inline void check_shapes(std::vector<std::vector<std::size_t>> const& shapes, std::mt19937& rng, extra_t ... extra)
+{
+	auto const layouts = tlib::gtest::generate_permutations<std::size_t,rank> ();
+	for(auto const& na : shapes)
+		for(auto const& pia : layouts)
+			for(auto q = 1ul; q <= rank; ++q)
+				for(auto cut : {false, true}){
+					auto pr = tlib::gtest::make_problem<value_type>(q, na, pia, cut, rng);
+					SCOPED_TRACE("q=" + std::to_string(q) + " cut=" + std::to_string(cut));
+					run_policy(execution_policy(), slicing_policy(), fusion_policy(), pr, extra...);
+				}
+}
 
 // extra arguments are passed to detail::ttv after the order p, e.g. the number of loop threads
 template<class value_type, class size_type, class execution_policy, class slicing_policy, class fusion_policy, unsigned rank, class ... extra_t>
 inline void check_tensor_times_vector(const size_type init, const size_type steps, extra_t ... extra)
 {
+	auto shapes = tlib::gtest::generate_shapes<size_type,rank> (std::vector<size_type>(rank,init), std::vector<size_type>(rank,steps));
+	auto rng = std::mt19937(rank*7919u + unsigned(init) + unsigned(steps));
+	check_shapes<value_type,execution_policy,slicing_policy,fusion_policy,rank>(shapes, rng, extra...);
+}
 
-	auto init_v  = std::vector<size_type>(rank,init );
-	auto steps_v = std::vector<size_type>(rank,steps);
+// extents that reach the blocks of 32 rows of the own parallel kernels, a full block and a rest
+inline std::vector<std::vector<std::size_t>> large_shapes(unsigned rank)
+{
+	if(rank == 2u) return {{33,2},{2,33},{64,3},{3,65},{40,40}};
+	if(rank == 3u) return {{33,2,3},{2,34,3},{3,2,65},{33,5,7},{4,40,5},{9,9,9}};
+	return {{33,2,3,2},{2,3,34,2},{3,2,2,40},{5,4,3,33}};
+}
 
-	auto shapes  = tlib::gtest::generate_shapes      <size_type,rank> (init_v,steps_v);
-	auto layouts = tlib::gtest::generate_permutations<size_type,rank> (); 
-	
-	auto ep = execution_policy();
-	auto sp = slicing_policy();
-	auto fp = fusion_policy();
+template<class value_type, class execution_policy, class slicing_policy, class fusion_policy, class ... extra_t>
+inline void check_large(extra_t ... extra)
+{
+	auto rng = std::mt19937(99u);
+	check_shapes<value_type,execution_policy,slicing_policy,fusion_policy,2u>(large_shapes(2u), rng, extra...);
+	check_shapes<value_type,execution_policy,slicing_policy,fusion_policy,3u>(large_shapes(3u), rng, extra...);
+	check_shapes<value_type,execution_policy,slicing_policy,fusion_policy,4u>(large_shapes(4u), rng, extra...);
+}
 
-	for(auto const& na : shapes)
-	{
-
-		assert(detail::is_valid_shape(na.begin(), na.end()));
-
-		auto nna = std::accumulate(na.begin(),na.end(), 1ul, std::multiplies<size_type>());		
-		auto a   = std::vector<value_type>(nna,value_type{});		
-
-		for(auto const& pia : layouts)
-		{
-			assert(detail::is_valid_layout(pia.begin(), pia.end()));
-
-			auto wa = detail::generate_strides (na ,pia );
-			
-			assert(detail::is_valid_strides(pia.begin(), pia.end(),wa.begin()));
-
-			for(auto q = 1ul; q <= rank; ++q)
-			{
-				ttv_init(q,a,na,wa,pia);
-				
-				auto b = std::vector(na[q-1],value_type{1});
-				
-//				std::cout <<"a = [ "; std::copy(a.begin(), a.end(), std::ostream_iterator<value_type>(std::cout, " ")); std::cout <<"];" << std::endl;
-
-				ttv_check(ep,sp,fp,  q,a,b,na,wa,pia, extra...);
-			}
-//			std::cout << std::endl;
-		}
+// order 1: C is one element
+template<class value_type, class execution_policy, class slicing_policy, class fusion_policy, class ... extra_t>
+inline void check_order_one(extra_t ... extra)
+{
+	auto rng = std::mt19937(5u);
+	for(auto n : {1ul, 2ul, 7ul, 33ul, 100ul}){
+		auto pr = tlib::gtest::make_problem<value_type>(1ul, {n}, {1ul}, false, rng);
+		run_policy(execution_policy(), slicing_policy(), fusion_policy(), pr, extra...);
 	}
 }
 
-
-// runs every valid number of fused modes with both kernels and every configuration through plan and execute and checks C
-template<class value_type, class size_type, unsigned rank>
-inline void check_fused_modes(const size_type init, const size_type steps)
+// the configurations of plan and execute
+template<class value_type>
+inline std::vector<detail::config> all_configs()
 {
-	auto const shapes  = tlib::gtest::generate_shapes      <size_type,rank> (std::vector<size_type>(rank,init),std::vector<size_type>(rank,steps));
-	auto const layouts = tlib::gtest::generate_permutations<size_type,rank> ();
-	auto const cores   = detail::get_number_cores();
-
+	auto const cores = detail::get_number_cores();
 	auto configs = std::vector<detail::config>{
 		{1u, 1u, detail::schedule::sequential},
 		{1u, cores, detail::schedule::sequential},
@@ -220,42 +114,43 @@ inline void check_fused_modes(const size_type init, const size_type steps)
 	}
 	if(cores >= 4u)
 		configs.push_back({cores/4u, 2u, detail::schedule::loop, true, detail::placement::compact});
+	return configs;
+}
 
-	for(auto const& na : shapes){
-		auto a = std::vector<value_type>(std::accumulate(na.begin(),na.end(), 1ul, std::multiplies<size_type>()));
-		for(auto const& pia : layouts){
-			auto const wa = detail::generate_strides(na,pia);
-			for(auto q = 1ul; q <= rank; ++q){
-				ttv_init(q,a,na,wa,pia);
-				auto const b   = std::vector(na[q-1],value_type{1});
-				auto const nb  = std::vector<size_type>{b.size()};
-				auto const pic = detail::generate_output_layout(pia,q);
-				auto const nc  = detail::generate_output_shape (na ,q);
-				auto const wc  = detail::generate_strides      (nc ,pic);
-				auto const nq  = na[q-1];
-				auto const qh  = detail::inverse_mode(pia.begin(),pia.end(),q);
-				auto const max_fused = detail::is_case<8>(rank,q,pia.data()) ? qh-1 : 1u;
-				auto const compute_element = [nq](size_type i){return (nq*nq*(2ul*i-1ul)+nq)/2ul;};
+// runs every valid number of fused modes with both kernels and every configuration through plan and execute and checks C
+template<class value_type, unsigned rank>
+inline void check_fused_modes(const std::size_t init, const std::size_t steps)
+{
+	auto const shapes  = tlib::gtest::generate_shapes<std::size_t,rank> (std::vector<std::size_t>(rank,init),std::vector<std::size_t>(rank,steps));
+	auto const layouts = tlib::gtest::generate_permutations<std::size_t,rank> ();
+	auto const configs = all_configs<value_type>();
+	auto rng = std::mt19937(rank);
 
-				for(auto k : {detail::kernel::blas, detail::kernel::own})
-				for(auto fused = 1u; fused <= max_fused; ++fused)
-				for(auto const& cf : configs){
-					auto c = std::vector<value_type>(std::accumulate(nc.begin(),nc.end(), 1ul, std::multiplies<size_type>()));
-					auto const pl = detail::plan(fused, k, unsigned(q), rank, na.data(), wa.data(), pia.data(), nb.data(), nc.data(), wc.data(), pic.data());
-					detail::execute(pl, cf, a.data(), b.data(), c.data());
-					SCOPED_TRACE("q=" + std::to_string(q) + " fused=" + std::to_string(fused) + " loop=" + std::to_string(cf.loop_threads) + " blas=" + std::to_string(cf.blas_threads));
-					ttv_check_recursive(size_type(rank-1), size_type(qh), size_type(0), c, nc, wc, pic, compute_element);
+	for(auto const& na : shapes)
+		for(auto const& pia : layouts)
+			for(auto q = 1ul; q <= rank; ++q)
+				for(auto cut : {false, true}){
+					auto const qh = detail::inverse_mode(pia.begin(),pia.end(),q);
+					// complete modes fuse up to qh-1, a cut one only the first mode
+					auto const max_fused = detail::is_case<8>(rank,q,pia.data()) ? (cut ? 1u : unsigned(qh-1)) : 1u;
+					for(auto k : {detail::kernel::blas, detail::kernel::own})
+					for(auto fused = 0u; fused <= max_fused; ++fused)
+					for(auto const& cf : configs){
+						auto pr = tlib::gtest::make_problem<value_type>(q, na, pia, cut, rng);
+						auto const pl = detail::plan(fused, k, unsigned(q), rank, pr.na.data(), pr.wa.data(), pr.pia.data(), pr.nb.data(), pr.nc.data(), pr.wc.data(), pr.pic.data());
+						detail::execute(pl, cf, pr.a(), pr.b.data(), pr.c());
+						SCOPED_TRACE("q=" + std::to_string(q) + " cut=" + std::to_string(cut) + " fused=" + std::to_string(fused) + " loop=" + std::to_string(cf.loop_threads) + " blas=" + std::to_string(cf.blas_threads));
+						tlib::gtest::expect_matches_reference(pr);
+					}
 				}
-			}
-		}
-	}
 }
 
 TEST(TensorTimesVector, EveryNumberOfFusedModes)
 {
-	check_fused_modes<double,std::size_t,3u>(2u,3);
-	check_fused_modes<double,std::size_t,4u>(2u,2);
-	check_fused_modes<double,std::size_t,5u>(2u,1);
+	check_fused_modes<double,3u>(2u,3);
+	check_fused_modes<double,4u>(2u,2);
+	check_fused_modes<float ,3u>(2u,2);
+	check_fused_modes<double,5u>(2u,1);
 }
 
 TEST(TensorTimesVector, FusedModesGiveCallsAndRows)
@@ -274,14 +169,150 @@ TEST(TensorTimesVector, FusedModesGiveCallsAndRows)
 	EXPECT_THROW(plan(3u), std::runtime_error);
 }
 
+TEST(TensorTimesVector, CutModesStopTheFusion)
+{
+	// A is the subtensor (4,3,5,2) of the buffer (6,3,5,2), so mode 1 is cut and modes 1 and 2 cannot fuse
+	auto const na  = std::vector<std::size_t>{4,3,5,2}, pia = std::vector<std::size_t>{1,2,3,4};
+	auto const nb  = std::vector<std::size_t>{5};
+	auto const pic = detail::generate_output_layout(pia,3ul), nc = detail::generate_output_shape(na,3ul);
+	auto const wa  = tlib::gtest::view_strides({6,3,5,2}, pia), wc = detail::generate_strides(nc,pic);
+	auto const plan = [&](unsigned fused){ return detail::plan(fused, detail::kernel::blas, 3u, 4u, na.data(), wa.data(), pia.data(), nb.data(), nc.data(), wc.data(), pic.data()); };
+	EXPECT_EQ(plan(0u).rows(), 4u);
+	EXPECT_EQ(plan(0u).calls(), 6u);
+	EXPECT_THROW(plan(2u), std::runtime_error);
+}
+
+TEST(TensorTimesVector, ContiguousAndCutStrides)
+{
+	namespace d = detail;
+	using v = std::vector<std::size_t>;
+	auto const check = [](v n, v w, v pi){ return d::is_valid_view_strides(n.data(), w.data(), pi.data(), unsigned(n.size())); };
+	EXPECT_TRUE (check({4,3,5}, {1,4,12}, {1,2,3}));    // complete
+	EXPECT_TRUE (check({4,3,5}, {1,6,24}, {1,2,3}));    // cut modes
+	EXPECT_TRUE (check({4,3,5}, {15,5,1}, {3,2,1}));    // last-order
+	EXPECT_TRUE (check({4,1,5}, {1,7,4}, {1,2,3}));     // the stride of an extent 1 is free
+	EXPECT_FALSE(check({4,3,5}, {2,8,24}, {1,2,3}));    // step in the innermost mode
+	EXPECT_FALSE(check({4,3,5}, {1,3,12}, {1,2,3}));    // overlap
+	EXPECT_FALSE(check({4,3,5}, {1,4,8}, {1,2,3}));     // overlap
+	EXPECT_FALSE(check({4,3,5}, {1,0,12}, {1,2,3}));    // zero stride
+	EXPECT_FALSE(check({4,3,5}, {12,4,1}, {1,2,3}));    // strides that decrease along the layout
+}
+
+TEST(TensorTimesVector, UnsupportedStridesAndLayoutsThrow)
+{
+	auto rng = std::mt19937(3u);
+	auto const na = std::vector<std::size_t>{6,5,4}, pia = std::vector<std::size_t>{1,2,3};
+	for(auto q = 1ul; q <= 3ul; ++q){
+		auto call = [&](tlib::gtest::ttv_problem<double>& pr){
+			ttv(execution_policy::seq_blas, slicing_policy::subtensor, fusion_policy::none, pr.q, pr.p, pr.a(), pr.na.data(), pr.wa.data(), pr.pia.data(),
+			    pr.b.data(), pr.nb.data(), pr.c(), pr.nc.data(), pr.wc.data(), pr.pic.data());
+		};
+		auto step = tlib::gtest::make_problem<double>(q, na, pia, false, rng);
+		step.wa[0] = 2;                                                 // a step in the innermost mode
+		EXPECT_THROW(call(step), std::runtime_error);
+		auto overlap = tlib::gtest::make_problem<double>(q, na, pia, false, rng);
+		overlap.wa[1] = 3;                                              // rows overlap
+		EXPECT_THROW(call(overlap), std::runtime_error);
+		auto cstep = tlib::gtest::make_problem<double>(q, na, pia, false, rng);
+		cstep.wc[0] = 2;                                                // a step in C
+		EXPECT_THROW(call(cstep), std::runtime_error);
+		auto layout = tlib::gtest::make_problem<double>(q, na, pia, false, rng);
+		std::swap(layout.pic[0], layout.pic[1]);                        // C is not in the layout of A without mode q
+		EXPECT_ANY_THROW(call(layout));
+	}
+	// case 1 to 5 as well: pic is checked against pia for order 2
+	auto pr = tlib::gtest::make_problem<double>(1ul, {5,4}, {1,2}, false, rng);
+	pr.pic = {2};
+	EXPECT_ANY_THROW(ttv(execution_policy::seq, slicing_policy::subtensor, fusion_policy::none, pr.q, pr.p, pr.a(), pr.na.data(), pr.wa.data(), pr.pia.data(),
+	                     pr.b.data(), pr.nb.data(), pr.c(), pr.nc.data(), pr.wc.data(), pr.pic.data()));
+}
+
+TEST(TensorTimesVector, OrderOne)
+{
+	check_order_one<double,execution_policy::sequential_t,slicing_policy::subtensor_t,fusion_policy::none_t>();
+	check_order_one<float ,execution_policy::sequential_blas_t,slicing_policy::subtensor_t,fusion_policy::none_t>();
+	check_order_one<double,execution_policy::parallel_t,slicing_policy::subtensor_t,fusion_policy::none_t>();
+	check_order_one<double,execution_policy::parallel_blas_t,slicing_policy::subtensor_t,fusion_policy::all_t>();
+	check_order_one<double,execution_policy::parallel_loop_t,slicing_policy::subtensor_t,fusion_policy::all_t>();
+	check_order_one<double,execution_policy::combined_t,slicing_policy::combined_t,fusion_policy::all_t>();
+}
+
+TEST(TensorTimesVector, LargeExtentsAndFloat)
+{
+	namespace ep = execution_policy; namespace sp = slicing_policy; namespace fp = fusion_policy;
+	check_large<double,ep::sequential_t,sp::subtensor_t,fp::none_t>();
+	check_large<double,ep::sequential_blas_t,sp::subtensor_t,fp::none_t>();
+	check_large<double,ep::parallel_t,sp::subtensor_t,fp::none_t>();
+	check_large<float ,ep::parallel_t,sp::subtensor_t,fp::none_t>();
+	check_large<float ,ep::parallel_blas_t,sp::slice_t,fp::all_t>();
+	check_large<float ,ep::parallel_loop_t,sp::slice_t,fp::all_t>();
+	check_large<double,ep::parallel_loop_t,sp::subtensor_t,fp::all_t>();
+	check_large<float ,ep::parallel_taskloop_t,sp::subtensor_t,fp::none_t>();
+	check_large<double,ep::combined_t,sp::combined_t,fp::all_t>();
+	check_large<float ,ep::parallel_loop_blas_t,sp::subtensor_t,fp::all_t>(0u);
+}
+
+TEST(TensorTimesVector, FloatEveryPolicy)
+{
+	namespace ep = execution_policy; namespace sp = slicing_policy; namespace fp = fusion_policy;
+	check_tensor_times_vector<float,std::size_t,ep::sequential_t,sp::subtensor_t,fp::none_t,3u>(2u,3);
+	check_tensor_times_vector<float,std::size_t,ep::sequential_blas_t,sp::slice_t,fp::none_t,3u>(2u,3);
+	check_tensor_times_vector<float,std::size_t,ep::parallel_t,sp::subtensor_t,fp::none_t,4u>(2u,2);
+	check_tensor_times_vector<float,std::size_t,ep::parallel_loop_t,sp::subtensor_t,fp::all_t,4u>(2u,2);
+	check_tensor_times_vector<float,std::size_t,ep::combined_t,sp::combined_t,fp::all_t,3u>(2u,3);
+}
+
+// ttv leaves the BLAS threads and the OpenMP threads of the caller as it found them
+TEST(TensorTimesVector, CallerThreadsAreRestored)
+{
+	namespace ep = execution_policy; namespace sp = slicing_policy; namespace fp = fusion_policy;
+	auto rng = std::mt19937(11u);
+	auto const saved = omp_get_max_threads();
+	omp_set_num_threads(3);
+	auto const blas_before = detail::get_blas_threads();
+	for(auto q = 1ul; q <= 3ul; ++q){
+		auto pr = tlib::gtest::make_problem<double>(q, {40,40,40}, {1,2,3}, false, rng);
+		run_policy(ep::par_blas, sp::subtensor, fp::all, pr);
+		EXPECT_EQ(omp_get_max_threads(), 3);
+		EXPECT_EQ(detail::get_blas_threads(), blas_before);
+		pr = tlib::gtest::make_problem<double>(q, {40,40,40}, {1,2,3}, false, rng);
+		run_policy(ep::par_blas_loop, sp::slice, fp::all, pr, 2u);
+		EXPECT_EQ(omp_get_max_threads(), 3);
+		EXPECT_EQ(detail::get_blas_threads(), blas_before);
+		pr = tlib::gtest::make_problem<double>(q, {40,40,40}, {1,2,3}, false, rng);
+		run_policy(ep::combined, sp::combined, fp::all, pr);
+		EXPECT_EQ(omp_get_max_threads(), 3);
+		EXPECT_EQ(detail::get_blas_threads(), blas_before);
+	}
+	omp_set_num_threads(saved);
+}
+
+// the own parallel kernels take the number of threads of the request, here fewer than the cores and more than the cores
+TEST(TensorTimesVector, OwnKernelsOnRequestedThreads)
+{
+	auto rng = std::mt19937(13u);
+	auto const cores = detail::get_number_cores();
+	for(auto threads : {1u, 2u, 3u, cores, 2u*cores})
+		for(auto q = 1ul; q <= 3ul; ++q)
+			for(auto const& pia : {std::vector<std::size_t>{1,2,3}, std::vector<std::size_t>{3,2,1}}){
+				auto pr = tlib::gtest::make_problem<double>(q, {70,37,5}, pia, false, rng);
+				auto const pl = detail::plan(detail::plan::subtensors, detail::kernel::own, unsigned(q), 3u, pr.na.data(), pr.wa.data(), pr.pia.data(), pr.nb.data(), pr.nc.data(), pr.wc.data(), pr.pic.data());
+				if(pl.single()){
+					pl.run_single(pr.a(), pr.b.data(), pr.c(), threads);
+					tlib::gtest::expect_matches_reference(pr);
+				}
+			}
+}
+
 
 // splits the one gemv of cases 6 and 7 into chunks with both kernels and every configuration and checks C
-template<class value_type, class size_type, unsigned rank>
-inline void check_chunks(const size_type init, const size_type steps)
+template<class value_type, unsigned rank>
+inline void check_chunks(const std::size_t init, const std::size_t steps)
 {
-	auto const shapes  = tlib::gtest::generate_shapes      <size_type,rank> (std::vector<size_type>(rank,init),std::vector<size_type>(rank,steps));
-	auto const layouts = tlib::gtest::generate_permutations<size_type,rank> ();
+	auto const shapes  = tlib::gtest::generate_shapes<std::size_t,rank> (std::vector<std::size_t>(rank,init),std::vector<std::size_t>(rank,steps));
+	auto const layouts = tlib::gtest::generate_permutations<std::size_t,rank> ();
 	auto const cores   = detail::get_number_cores();
+	auto rng = std::mt19937(17u);
 
 	auto configs = std::vector<detail::config>{
 		{1u, 1u, detail::schedule::sequential},
@@ -297,44 +328,31 @@ inline void check_chunks(const size_type init, const size_type steps)
 	if(cores >= 4u)
 		configs.push_back({cores/4u, 2u, detail::schedule::loop, true, detail::placement::compact});
 
-	for(auto const& na : shapes){
-		auto a = std::vector<value_type>(std::accumulate(na.begin(),na.end(), 1ul, std::multiplies<size_type>()));
-		for(auto const& pia : layouts){
-			auto const wa = detail::generate_strides(na,pia);
+	for(auto const& na : shapes)
+		for(auto const& pia : layouts)
 			for(auto q = 1ul; q <= rank; ++q){
 				if(!detail::is_case<6>(rank,q,pia.data()) && !detail::is_case<7>(rank,q,pia.data()))
 					continue;
-				ttv_init(q,a,na,wa,pia);
-				auto const b   = std::vector(na[q-1],value_type{1});
-				auto const nb  = std::vector<size_type>{b.size()};
-				auto const pic = detail::generate_output_layout(pia,q);
-				auto const nc  = detail::generate_output_shape (na ,q);
-				auto const wc  = detail::generate_strides      (nc ,pic);
-				auto const nq  = na[q-1];
-				auto const qh  = detail::inverse_mode(pia.begin(),pia.end(),q);
-				auto const nn  = unsigned(a.size() / nq);
-				auto const compute_element = [nq](size_type i){return (nq*nq*(2ul*i-1ul)+nq)/2ul;};
-
+				auto const nn = unsigned(std::accumulate(na.begin(),na.end(), std::size_t{1}, std::multiplies<>()) / na[q-1]);
 				for(auto k : {detail::kernel::blas, detail::kernel::own})
 				for(auto chunks : {1u, 2u, 3u, nn})
 				for(auto const& cf : configs){
 					if(chunks > nn) continue;
-					auto c = std::vector<value_type>(std::accumulate(nc.begin(),nc.end(), 1ul, std::multiplies<size_type>()));
-					auto const pl = detail::plan(detail::plan::slices, k, unsigned(q), rank, na.data(), wa.data(), pia.data(), nb.data(), nc.data(), wc.data(), pic.data(), chunks);
+					auto pr = tlib::gtest::make_problem<value_type>(q, na, pia, false, rng);
+					auto const pl = detail::plan(detail::plan::slices, k, unsigned(q), rank, pr.na.data(), pr.wa.data(), pr.pia.data(), pr.nb.data(), pr.nc.data(), pr.wc.data(), pr.pic.data(), chunks);
 					EXPECT_EQ(pl.calls(), chunks);
-					detail::execute(pl, cf, a.data(), b.data(), c.data());
+					detail::execute(pl, cf, pr.a(), pr.b.data(), pr.c());
 					SCOPED_TRACE("q=" + std::to_string(q) + " chunks=" + std::to_string(chunks) + " loop=" + std::to_string(cf.loop_threads) + " blas=" + std::to_string(cf.blas_threads));
-					ttv_check_recursive(size_type(rank-1), size_type(qh), size_type(0), c, nc, wc, pic, compute_element);
+					tlib::gtest::expect_matches_reference(pr);
 				}
 			}
-		}
-	}
 }
 
 TEST(TensorTimesVector, ChunksOfCases6And7)
 {
-	check_chunks<double,std::size_t,3u>(2u,3);
-	check_chunks<double,std::size_t,4u>(2u,2);
+	check_chunks<double,3u>(2u,3);
+	check_chunks<float ,3u>(2u,2);
+	check_chunks<double,4u>(2u,2);
 }
 
 TEST(TensorTimesVector, InvalidChunksThrow)
