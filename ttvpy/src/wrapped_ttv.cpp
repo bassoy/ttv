@@ -152,7 +152,7 @@ ttvs(std::size_t const non_contraction_mode,
 
     c  = ttv(r0, apy, bs[p-2]); // c.ndim = p-1
     for(; r1 > q ; --r1) { assert(c.request().ndim==r1); c = ttv(r1, c, bs[r1-2]); }
-    for(; r2 > 0u; --r2) { assert(c.request().ndim==r2); c = ttv(r2, c, bs[r2-1]); }  
+    for(; r2 > 0u; --r2) { assert(c.request().ndim==r2+1); c = ttv(r2, c, bs[r2-1]); }  
     
     
   }
@@ -162,8 +162,8 @@ ttvs(std::size_t const non_contraction_mode,
     auto r2 = q==1u ? 2u:q;
     c  = ttv(r0, apy, bs.at(0));   
     
-    for(; r1 < q; ++r1) { assert(c.request().ndim==(p-r1)); c = ttv(1, c, bs.at(r1-1)); }
-    for(; r2 < p; ++r2) { assert(c.request().ndim==(p-r2)); c = ttv(2, c, bs.at(r2-1)); }
+    for(; r1 < q; ++r1) { assert(c.request().ndim==(p-r1+1)); c = ttv(1, c, bs.at(r1-1)); }
+    for(; r2 < p; ++r2) { assert(c.request().ndim==(p-r2+1)); c = ttv(2, c, bs.at(r2-1)); }
   }
   else /*if ( morder == "optimal" )*/ {  
     
