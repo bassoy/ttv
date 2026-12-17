@@ -100,4 +100,28 @@ inline bool is_valid_strides(InputIt1 layout_begin, InputIt1 layout_end, InputIt
 	//	[stride_begin]( auto l ) {return stride_begin[l-2] > stride_begin[l-1];} );
 }
 
+/** \brief Checks that the strides describe a subtensor whose modes are contiguous but may be cut
+ *
+ * The innermost mode of the layout has stride 1, the strides grow along the layout with
+ * w[pi[r]] >= w[pi[r-1]] * n[pi[r-1]], so the modes do not overlap. A mode of extent 1 has no constraint.
+ * Steps in the innermost mode, zero strides and strides that overlap are not valid.
+ *
+ * \param n extents, w strides, pi layout (one-based), p number of modes
+*/
+template<class size_type>
+inline bool is_valid_view_strides(size_type const*const n, size_type const*const w, size_type const*const pi, unsigned p)
+{
+	auto end = std::size_t{1};
+	for(auto r = 0u; r < p; ++r){
+		auto const nr = std::size_t(n[pi[r]-1]);
+		auto const wr = std::size_t(w[pi[r]-1]);
+		if(nr == 1u)
+			continue;
+		if(r == 0u ? wr != 1u : wr < end)
+			return false;
+		end = wr*nr;
+	}
+	return true;
+}
+
 } // namespace tlib::ttv::detail

@@ -17,6 +17,9 @@
 
 #pragma once
 
+#include <limits>
+#include <stdexcept>
+
 #include "detail/tensor_times_vector.h"
 #include "detail/tensor.h"
 #include "detail/tags.h"
@@ -26,29 +29,31 @@ namespace tlib::ttv
 		
 
 /**
- * \brief Implements a mode-q tensor-times-vector-multiplication
+ * \brief Implements a mode-q tensor-times-vector-multiplication C = A x_q b
  *
+ * Every execution overwrites C, so C needs no initialization. A and C may be subtensors of larger arrays if their modes are
+ * contiguous but cut: the stride of the innermost mode of the layout is 1, the strides grow along the layout and the modes do not overlap.
+ * Every other stride layout, such as a step in the innermost mode, throws std::runtime_error.
+ * For p = 1 the result C is one element, and nc, wc and pic may point to any object.
  *
- * @tparam value_t           type of the elements which is usually an floating point type, i.e. float, double or int
- * @tparam size_t size       type of the extents, strides and layout elements which is usually std::size_t
- * @tparam execution_policy  type of the execution policy which can be tlib::execution::seq, tlib::execution::par or tlib::execution::blas.
- * @tparam slicing_policy    type of the slicing policy which can be tlib::slicing::small or tlib::slicing::large
- * @tparam fusion_policy     type of the loop fusion policy which can be tlib::loop_fusion::none, tlib::loop_fusion::outer or tlib::loop_fusion::all
+ * @tparam value_t           type of the elements, float or double
+ * @tparam size_t            type of the extents, strides and layout elements which is usually std::size_t
+ * @tparam execution_t       type of the execution policy of tlib::ttv::execution_policy, e.g. seq, seq_blas, par, par_loop, par_blas or combined
+ * @tparam slicing_t         type of the slicing policy of tlib::ttv::slicing_policy: slice or subtensor
+ * @tparam fusion_t          type of the loop fusion policy of tlib::ttv::fusion_policy: none, outer or all
  *
  * \param q  mode of the contraction with 1 <= q <= p
  * \param p  rank of the array A with p > 0.
  * \param a  pointer to the array A.
  * \param na extents of the array A. Length of the tuple must be p.
  * \param wa strides of the array A. Length of the tuple must be p.
- * \param pia permutations of the indices of array A. Length of the tuple must be p.
- * \param b  pointer to the vector b.
+ * \param pia layout of the array A. Length of the tuple must be p.
+ * \param b  pointer to the vector b, which has stride 1.
  * \param nb extents of the vector b. Length of the tuple must be 1.
- * \param wb strides of the vector b. Length of the tuple must be 1.
- * \param pib permutations of the indices of array B. Length of the tuple must be 1.
  * \param c  pointer to the array C.
  * \param nc extents of the array C. Length of the tuple must be p-1.
  * \param wc strides of the array C. Length of the tuple must be p-1.
- * \param pic permutations of the indices of array C. Length of the tuple must be p-1. 
+ * \param pic layout of the array C. Length of the tuple must be p-1.
  *
 */
 template<class value_t, class size_t, class execution_t, class slicing_t, class fusion_t>
@@ -69,26 +74,26 @@ inline void ttv(
 
 	if(na==nullptr) throw std::runtime_error("Error in tlib::tensor_times_vector: pointer to input tensor shape vector na should not be zero.");
 	if(nb==nullptr) throw std::runtime_error("Error in tlib::tensor_times_vector: pointer to input vector shape vector nb should not be zero.");
-	if(nc==nullptr) throw std::runtime_error("Error in tlib::tensor_times_vector: pointer to output tensor shape vector nc should not be zero.");
-
 	if(wa==nullptr) throw std::runtime_error("Error in tlib::tensor_times_vector: pointer to input tensor stride vector wa should not be zero.");
-	if(wc==nullptr) throw std::runtime_error("Error in tlib::tensor_times_vector: pointer to output tensor stride vector wc should not be zero.");
-
 	if(pia==nullptr) throw std::runtime_error("Error in tlib::tensor_times_vector: pointer to input tensor permutation vector pia should not be zero.");
-	if(pic==nullptr) throw std::runtime_error("Error in tlib::tensor_times_vector: pointer to output tensor permutation vector pic should not be zero.");
+	if(p>1 && (nc==nullptr || wc==nullptr || pic==nullptr)) throw std::runtime_error("Error in tlib::tensor_times_vector: pointers to the shape, stride and permutation vector of C should not be zero.");
+
+	if(p > std::numeric_limits<unsigned>::max() || q > std::numeric_limits<unsigned>::max())
+		throw std::runtime_error("Error in tlib::tensor_times_vector: the order does not fit an unsigned integer.");
 
 	if(na[q-1] != nb[0]) throw std::runtime_error("Error in tlib::tensor_times_vector: contraction dimension of A and B are not equal.");
 	
 	if(!detail::is_valid_shape(na,na+p     )) throw std::runtime_error("Error in tlib::tensor_times_vector: shape vector of A is not valid.");
-	if(!detail::is_valid_shape(nc,nc+p-1   )) throw std::runtime_error("Error in tlib::tensor_times_vector: shape vector of C is not valid.");
-
 	if(!detail::is_valid_layout(pia,pia+p  )) throw std::runtime_error("Error in tlib::tensor_times_vector: layout vector of A is not valid.");
-	if(!detail::is_valid_layout(pic,pic+p-1)) throw std::runtime_error("Error in tlib::tensor_times_vector: layout vector of C is not valid.");	
+	if(!detail::is_valid_view_strides(na,wa,pia,unsigned(p))) throw std::runtime_error("Error in tlib::tensor_times_vector: strides of A are not those of a subtensor with contiguous modes.");
 
-	if(!detail::is_valid_strides(pia,pia+p,   wa)) throw std::runtime_error("Error in tlib::tensor_times_vector: stride vector of A is not valid.");
-	if(!detail::is_valid_strides(pic,pic+p-1, wc)) throw std::runtime_error("Error in tlib::tensor_times_vector: stride vector of C is not valid.");
+	if(p>1){
+		if(!detail::is_valid_shape(nc,nc+p-1   )) throw std::runtime_error("Error in tlib::tensor_times_vector: shape vector of C is not valid.");
+		if(!detail::is_valid_layout(pic,pic+p-1)) throw std::runtime_error("Error in tlib::tensor_times_vector: layout vector of C is not valid.");	
+		if(!detail::is_valid_view_strides(nc,wc,pic,unsigned(p-1))) throw std::runtime_error("Error in tlib::tensor_times_vector: strides of C are not those of a subtensor with contiguous modes.");
+	}
 
-	detail::ttv(ep,sp,fp,  q,p, a,na,wa,pia, b,nb, c,nc,wc,pic);
+	detail::ttv(ep,sp,fp,  unsigned(q),unsigned(p), a,na,wa,pia, b,nb, c,nc,wc,pic);
 }
 
 

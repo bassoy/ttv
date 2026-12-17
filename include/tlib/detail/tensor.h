@@ -85,6 +85,7 @@ public:
 	tensor& operator=(value_t v)
 	{
 		std::fill(this->data().begin(), this->data().end(), v);
+		return *this;
 	}
 	
 	tensor_view_t operator()(std::size_t contraction_mode) const

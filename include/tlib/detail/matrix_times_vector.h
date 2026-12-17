@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
+#include <string>
+#include <type_traits>
 #include <stdexcept>
 #include <cassert>
 #include <numeric>
@@ -28,8 +31,6 @@
 
 
 namespace tlib::ttv::detail {
-
-static inline unsigned get_number_cores();
 
 /* @brief Lets a BLAS call or an own parallel kernel open one team below the level active in the calling thread and
  * none below that one
@@ -65,6 +66,25 @@ private:
     [[maybe_unused]] int levels_ = 0;
 };
 
+
+/* @brief The integer type of the BLAS: its calls take the extents and the leading dimension in it */
+#if defined USE_MKL
+using blas_int = MKL_INT;
+#elif defined USE_OPENBLAS
+using blas_int = blasint;
+#else
+using blas_int = int;
+#endif
+
+/* @brief Converts an extent or a leading dimension to the integer of the BLAS and throws if it does not fit */
+template<class size_t>
+inline blas_int to_blas_int(size_t const v)
+{
+    if(std::size_t(v) > std::size_t(std::numeric_limits<blas_int>::max()))
+        throw std::runtime_error("Error in tlib::ttv: extent " + std::to_string(std::size_t(v)) + " exceeds the integer of the BLAS.");
+    return blas_int(v);
+}
+
 /** \brief computes 2d-slice-times-vector
  *
  * a is a 2d-slice (M x N) i.e. (nn x na_m) where every ROW is CONTIGUOUSLY stored in memory.
@@ -72,15 +92,9 @@ private:
  * M number of rows    i.e. the length of a's column (nn)
  * N number of columns i.e. the length of a's row    (na_m)
  *
- * lda is the stride (na_m), the number of entries between two elements neighbouring elements of a column
+ * lda is the number of entries between the beginnings of two neighbouring rows
  *
- *
- * b is a vector or fiber and should point to a contiguously stored memory region of length nn
- *
- * c is a vector or fiber and should point to a contiguously stored memory region of length na_m
- *
- * \note performs this with blas library
- *
+ * b is a vector of length N and c is a vector of length M. The kernel overwrites c.
 */
 template<class value_t, class size_t>
 static inline void gemv_row(
@@ -91,11 +105,11 @@ static inline void gemv_row(
 		size_t const N, // na_m
 		size_t const lda) // na_m usually as
 {
-	for(auto i = 0ul; i < M; ++i){ // over row
+	for(std::size_t i = 0; i < M; ++i){ // over row
 		auto const*const __restrict arow = a+i*lda;
 		auto sum = value_t{};
-		#pragma omp simd reduction (+:sum) // aligned (arow,b : 32)
-		for(auto k = 0ul; k < N; ++k){ // over column
+		#pragma omp simd reduction (+:sum)
+		for(std::size_t k = 0; k < N; ++k){ // over column
 			sum += arow[k] * b[k];
 		}
 		c[i] = sum;
@@ -103,6 +117,7 @@ static inline void gemv_row(
 }
 
 
+/* @brief gemv_row on the given number of threads */
 template<class value_t, class size_t>
 void gemv_row_parallel(
 		value_t const*const __restrict a,
@@ -110,16 +125,16 @@ void gemv_row_parallel(
 		value_t      *const __restrict c,
 		size_t const M,
 		size_t const N,
-		size_t const lda)
+		size_t const lda,
+		unsigned const threads)
 {
     auto const levels = blas_levels{};
-    static const unsigned cores = get_number_cores();
-    #pragma omp parallel for schedule(static) num_threads(cores) proc_bind(spread)
-    for(unsigned i = 0; i < M; ++i){
+    #pragma omp parallel for schedule(static) num_threads(threads) proc_bind(spread)
+    for(std::size_t i = 0; i < M; ++i){
         auto const*const __restrict ai = a+i*lda;
         auto sum = value_t{};
         #pragma omp simd reduction (+:sum) 
-        for(unsigned j = 0; j < N; ++j)
+        for(std::size_t j = 0; j < N; ++j)
             sum += ai[j]*b[j];
         c[i] = sum;
     }
@@ -137,7 +152,7 @@ void gemv_row_parallel(
  *
  * b is a vector or fiber and should point to a contiguously stored memory region of length na_m
  *
- * c is a vector or fiber and should point to a contiguously stored memory region of length na_pia_1 or nn
+ * c is a vector or fiber of length M. The kernel sets c to zero first, so it overwrites c as a BLAS with beta = 0 does.
  *
 */
 template<class value_t, class size_t>
@@ -149,21 +164,23 @@ inline void gemv_col(
 		size_t const N, // na_m
 		size_t const lda) // wa_m
 {
-    for(unsigned i = 0; i < N; ++i){
+    for(std::size_t j = 0; j < M; ++j)
+        c[j] = value_t{};
+
+    for(std::size_t i = 0; i < N; ++i){
         auto const*const __restrict a0 = a+i*lda;
         auto      *const __restrict c0 = c;
         const auto bb = b[i];
 
         #pragma omp simd // aligned (c0,a0 : 32)
-        for(unsigned j = 0; j < M; ++j){
+        for(std::size_t j = 0; j < M; ++j){
             c0[j] += a0[j]  * bb;
         }
     }
 }	
 
 
-
-
+/* @brief gemv_col on the given number of threads, in blocks of 32 rows */
 template<class value_t, class size_t>
 void gemv_col_parallel(
 		value_t const*const __restrict a,
@@ -171,44 +188,51 @@ void gemv_col_parallel(
 		value_t      *const __restrict c,
 		size_t const M,
 		size_t const N,
-		size_t const lda)
+		size_t const lda,
+		unsigned const threads)
 {
     auto const levels = blas_levels{};
-    constexpr auto MB = 32;
-    const unsigned m = M/MB;
-    const unsigned MBmod = M%MB;
-    
-    static const unsigned cores = get_number_cores();
+    constexpr std::size_t MB = 32;
+    const std::size_t m = M/MB;
+    const std::size_t MBmod = M%MB;
 
-    #pragma omp parallel num_threads(cores) proc_bind(spread)
+    #pragma omp parallel num_threads(threads) proc_bind(spread)
     {
         #pragma omp for schedule(static) 
-        for(unsigned k = 0; k < m; ++k){
+        for(std::size_t k = 0; k < m; ++k){
             auto const*const __restrict ak = a+k*MB;
             auto      *const __restrict ck = c+k*MB;
 
-            for(unsigned i = 0; i < N; ++i){
+            for(std::size_t j = 0; j < MB; ++j)
+                ck[j] = value_t{};
+
+            for(std::size_t i = 0; i < N; ++i){
                 auto const*const __restrict ai = ak+i*lda;
                 auto      *const __restrict ci = ck;
                 const auto bb = b[i];
 
                 #pragma omp simd safelen(MB)
                 // aligned (ci,ai : 32)
-                for(unsigned j = 0; j < MB; ++j){
+                for(std::size_t j = 0; j < MB; ++j){
                     ci[j] += ai[j]  * bb;
                 }
             }
         }
 
         #pragma omp single
-        for(unsigned i = 0; i < N; ++i){
-            auto const*const __restrict ai = a+i*lda+m*MB;
-            auto      *const __restrict ci = c+m*MB;
-            const auto bb = b[i];
+        {
+            auto *const __restrict ct = c+m*MB;
+            for(std::size_t j = 0; j < MBmod; ++j)
+                ct[j] = value_t{};
 
-            #pragma omp simd // aligned (ci,ai : 32)
-            for(unsigned j = 0; j < MBmod; ++j){
-                ci[j] += ai[j]  * bb;
+            for(std::size_t i = 0; i < N; ++i){
+                auto const*const __restrict ai = a+i*lda+m*MB;
+                const auto bb = b[i];
+
+                #pragma omp simd // aligned (ci,ai : 32)
+                for(std::size_t j = 0; j < MBmod; ++j){
+                    ct[j] += ai[j]  * bb;
+                }
             }
         }
     }
@@ -232,28 +256,19 @@ inline void gemv_col_blas(
 		size_t const lda)
 {
     auto const levels = blas_levels{};
-#if defined USE_MKL
-    const MKL_INT MM = M;
-    const MKL_INT NN = N;
-    const MKL_INT LDA = lda;
-    const MKL_INT INC = 1;
-#elif defined USE_OPENBLAS || defined USE_BLIS
-    const auto MM = M;
-    const auto NN = N;
-    const auto LDA = lda;
-    const auto INC = size_t(1);
-#endif
-
-				// CblasColMajor CblasNoTrans      m         n     alpha  a   lda   x  incx  beta  y   incy
-#if defined USE_MKL || defined USE_OPENBLAS || USE_BLIS
-	if constexpr      ( std::is_same<value_t,float>::value )
-		cblas_sgemv(CblasColMajor, CblasNoTrans, MM,  NN, 1.0f,  const_cast<float*const>(a),  LDA, const_cast<float*const> (b), INC,  0.0f, const_cast<float*const> (c), INC);
-	else if constexpr ( std::is_same<value_t,double>::value )
-		cblas_dgemv(CblasColMajor, CblasNoTrans, MM,  NN, 1.0 ,  const_cast<double*const>(a), LDA, const_cast<double*const>(b), INC,  0.0 , const_cast<double*const>(c), INC);
-	else
-		gemv_col(a,b,c,M,N,lda);
+#if defined USE_MKL || defined USE_OPENBLAS || defined USE_BLIS
+    if constexpr (std::is_same<value_t,float>::value || std::is_same<value_t,double>::value){
+        const blas_int MM = to_blas_int(M), NN = to_blas_int(N), LDA = to_blas_int(lda), INC = 1;
+        // CblasColMajor CblasNoTrans      m         n     alpha  a   lda   x  incx  beta  y   incy
+        if constexpr ( std::is_same<value_t,float>::value )
+            cblas_sgemv(CblasColMajor, CblasNoTrans, MM,  NN, 1.0f,  const_cast<float*const>(a),  LDA, const_cast<float*const> (b), INC,  0.0f, const_cast<float*const> (c), INC);
+        else
+            cblas_dgemv(CblasColMajor, CblasNoTrans, MM,  NN, 1.0 ,  const_cast<double*const>(a), LDA, const_cast<double*const>(b), INC,  0.0 , const_cast<double*const>(c), INC);
+    }
+    else
+        gemv_col(a,b,c,M,N,lda);
 #else
-	gemv_col(a,b,c,M,N,lda);
+    gemv_col(a,b,c,M,N,lda);
 #endif
 }
 
@@ -275,27 +290,19 @@ inline void gemv_row_blas(
 		size_t const lda) // na_m usually as
 {
     auto const levels = blas_levels{};
-#if defined USE_MKL
-    const MKL_INT MM = M;
-    const MKL_INT NN = N;
-    const MKL_INT LDA = lda;
-    const MKL_INT INC = 1;
-#elif defined USE_OPENBLAS || defined USE_BLIS
-    const auto MM = M;
-    const auto NN = N;
-    const auto LDA = lda;
-    const auto INC = size_t(1);
-#endif
-		// CblasRowMajor CblasNoTrans      m         n     alpha  a   lda   x  incx  beta  y   incy
-#if defined USE_MKL || defined USE_OPENBLAS || USE_BLIS
-	if constexpr      ( std::is_same<value_t,float>::value )
-		cblas_sgemv(CblasRowMajor, CblasNoTrans, MM,  NN, 1.0f,  const_cast<float*const>(a),  LDA, const_cast<float*const> (b), INC,  0.0f, const_cast<float*const> (c),  INC);
-	else if constexpr ( std::is_same<value_t,double>::value )
-		cblas_dgemv(CblasRowMajor, CblasNoTrans, MM,  NN, 1.0 ,  const_cast<double*const>(a), LDA, const_cast<double*const>(b), INC,  0.0 , const_cast<double*const>(c),  INC);
-	else
-		gemv_row(a,b,c,M,N,lda);
+#if defined USE_MKL || defined USE_OPENBLAS || defined USE_BLIS
+    if constexpr (std::is_same<value_t,float>::value || std::is_same<value_t,double>::value){
+        const blas_int MM = to_blas_int(M), NN = to_blas_int(N), LDA = to_blas_int(lda), INC = 1;
+        // CblasRowMajor CblasNoTrans      m         n     alpha  a   lda   x  incx  beta  y   incy
+        if constexpr ( std::is_same<value_t,float>::value )
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, MM,  NN, 1.0f,  const_cast<float*const>(a),  LDA, const_cast<float*const> (b), INC,  0.0f, const_cast<float*const> (c),  INC);
+        else
+            cblas_dgemv(CblasRowMajor, CblasNoTrans, MM,  NN, 1.0 ,  const_cast<double*const>(a), LDA, const_cast<double*const>(b), INC,  0.0 , const_cast<double*const>(c),  INC);
+    }
+    else
+        gemv_row(a,b,c,M,N,lda);
 #else
-	gemv_row(a,b,c,M,N,lda);
+    gemv_row(a,b,c,M,N,lda);
 #endif
 }
 
@@ -308,7 +315,7 @@ inline void dot(
 {
 	auto sum = value_t{};
 	#pragma omp simd reduction (+:sum)
-	for(auto k = 0ul; k < M; ++k){
+	for(std::size_t k = 0; k < M; ++k){
 		sum += a[k] * b[k];
 	}
 	c[0] = sum;
@@ -320,111 +327,63 @@ inline void dot_parallel(
 	value_t const*const __restrict a,
 	value_t const*const __restrict b,
 	value_t      *const __restrict c,
-	size_t const M) // nn
+	size_t const M, // nn
+	unsigned const threads)
 {
     auto const levels = blas_levels{};
-    static const unsigned cores = get_number_cores();
-    
 	auto sum = value_t{};
-	#pragma omp parallel for schedule(static) num_threads(cores) proc_bind(spread) reduction (+:sum)
-	for(auto k = 0ul; k < M; ++k){
+	#pragma omp parallel for schedule(static) num_threads(threads) proc_bind(spread) reduction (+:sum)
+	for(std::size_t k = 0; k < M; ++k){
 		sum += a[k] * b[k];
 	}
 	c[0] = sum;
 }
 
 
-template<class size_t>
-inline auto compute_nfull(size_t const*const na, unsigned p)
+/* @brief Kernel of the gemv calls: BLAS or the simple loops of this file */
+enum class kernel { blas, own };
+
+/* @brief One call of cases 1 to 7 as a vector product, a row-major or a column-major matrix times vector
+ *
+ * dot:  c = a(0:N) . b
+ * row:  A is M x N with N contiguous entries per row and lda entries between two rows
+ * col:  A is M x N with M contiguous entries per column and lda entries between two columns
+ */
+struct gemv_call
 {
-	return std::accumulate( na, na+p, 1ul, std::multiplies<>()  );
-}
+    enum class type { dot, row, col };
+    type        t   = type::dot;
+    std::size_t M   = 1;
+    std::size_t N   = 1;
+    std::size_t ld  = 1;
+};
 
-
-
-template<class value_t, class size_t, class execution_policy>
-inline void mtv(execution_policy,
-                unsigned const m, unsigned const p,
-		value_t const*const a, size_t const*const na,     size_t const*const /*wa*/, size_t const*const pia,
-		value_t const*const b, size_t const*const /*nb*/,
-		value_t      *const c, size_t const*const /*nc*/, size_t const*const /*wc*/, size_t const*const /*pic*/ );
-
-
-template<class value_t, class size_t>
-inline void mtv(execution_policy::sequential_t,
-                unsigned const m, unsigned const p,
-                value_t const*const a, size_t const*const na,     size_t const*const /*wa*/, size_t const*const pia,
-                value_t const*const b, size_t const*const /*nb*/,
-                value_t      *const c, size_t const*const /*nc*/, size_t const*const /*wc*/, size_t const*const /*pic*/ )
+/* @brief Runs a gemv call with a kernel on the given number of threads; every kernel overwrites c
+ *
+ * The BLAS kernels take their threads from set_blas_threads, the own kernels and the dot product from threads.
+ * A dot product has no BLAS call, so the BLAS kernel computes it with the own loop.
+ */
+template<class value_t>
+inline void run_gemv(kernel k, unsigned threads, gemv_call const& g,
+                     value_t const*const a, value_t const*const b, value_t *const c)
 {
-	auto n = compute_nfull(na,p) / na[m-1];
-	
-	     if(is_case<1>(p,m,pia)) dot     (a,b,c,na[0]);
-	else if(is_case<2>(p,m,pia)) gemv_row(a,b,c,na[1],na[0],na[0] ); // first-order (column-major)
-	else if(is_case<3>(p,m,pia)) gemv_col(a,b,c,na[0],na[1],na[0] ); // first-order (column-major)
-	else if(is_case<4>(p,m,pia)) gemv_col(a,b,c,na[1],na[0],na[1] ); // last-order  (row-major)
-	else if(is_case<5>(p,m,pia)) gemv_row(a,b,c,na[0],na[1],na[1] ); // last-order  (row-major)
-	else if(is_case<6>(p,m,pia)) gemv_row(a,b,c,n,na[m-1],na[m-1]);
-	else if(is_case<7>(p,m,pia)) gemv_col(a,b,c,n,na[m-1],n);
+    using type = gemv_call::type;
+    auto const par = threads > 1u;
+    switch(g.t){
+    case type::dot:
+        if(par) dot_parallel(a,b,c,g.N,threads); else dot(a,b,c,g.N);
+        break;
+    case type::row:
+        if(k == kernel::blas)  gemv_row_blas(a,b,c,g.M,g.N,g.ld);
+        else if(par)           gemv_row_parallel(a,b,c,g.M,g.N,g.ld,threads);
+        else                   gemv_row(a,b,c,g.M,g.N,g.ld);
+        break;
+    case type::col:
+        if(k == kernel::blas)  gemv_col_blas(a,b,c,g.M,g.N,g.ld);
+        else if(par)           gemv_col_parallel(a,b,c,g.M,g.N,g.ld,threads);
+        else                   gemv_col(a,b,c,g.M,g.N,g.ld);
+        break;
+    }
 }
-
-
-
-template<class value_t, class size_t>
-inline void mtv(execution_policy::parallel_t,
-                unsigned const m, unsigned const p,
-		value_t const*const a, size_t const*const na,     size_t const*const /*wa*/, size_t const*const pia,
-		value_t const*const b, size_t const*const /*nb*/,
-		value_t      *const c, size_t const*const /*nc*/, size_t const*const /*wc*/, size_t const*const /*pic*/ )
-{
-	
-	auto n = compute_nfull(na,p) / na[m-1];
-	
-	     if(is_case<1>(p,m,pia)) dot_parallel     (a,b,c,na[0]);
-	else if(is_case<2>(p,m,pia)) gemv_row_parallel(a,b,c,na[1],na[0],na[0] ); // first-order (column-major)
-	else if(is_case<3>(p,m,pia)) gemv_col_parallel(a,b,c,na[0],na[1],na[0] ); // first-order (column-major)
-	else if(is_case<4>(p,m,pia)) gemv_col_parallel(a,b,c,na[1],na[0],na[1] ); // last-order  (row-major)
-	else if(is_case<5>(p,m,pia)) gemv_row_parallel(a,b,c,na[0],na[1],na[1] ); // last-order  (row-major)
-	else if(is_case<6>(p,m,pia)) gemv_row_parallel(a,b,c,n,na[m-1],na[m-1]);
-	else if(is_case<7>(p,m,pia)) gemv_col_parallel(a,b,c,n,na[m-1],n);		
-	
-}
-
-
-
-template<class value_t, class size_t>
-inline void mtv(execution_policy::parallel_blas_t,
-                unsigned const m, unsigned const p,
-		value_t const*const a, size_t const*const na,     size_t const*const /*wa*/, size_t const*const pia,
-		value_t const*const b, size_t const*const /*nb*/,
-		value_t      *const c, size_t const*const /*nc*/, size_t const*const /*wc*/, size_t const*const /*pic*/ )
-{
-
-	auto n = compute_nfull(na,p) / na[m-1];
-	
-	     if(is_case<1>(p,m,pia)) dot_parallel  (a,b,c,na[0]);
-	else if(is_case<2>(p,m,pia)) gemv_row_blas (a,b,c,na[1],na[0],na[0] ); // first-order (column-major)
-	else if(is_case<3>(p,m,pia)) gemv_col_blas (a,b,c,na[0],na[1],na[0] ); // first-order (column-major)
-	else if(is_case<4>(p,m,pia)) gemv_col_blas (a,b,c,na[1],na[0],na[1] ); // last-order  (row-major)
-	else if(is_case<5>(p,m,pia)) gemv_row_blas (a,b,c,na[0],na[1],na[1] ); // last-order  (row-major)
-	else if(is_case<6>(p,m,pia)) gemv_row_blas (a,b,c,n,na[m-1],na[m-1]);
-	else if(is_case<7>(p,m,pia)) gemv_col_blas (a,b,c,n,na[m-1],n);	
-}
-
-
-template<class value_t, class size_t>
-inline void mtv(
-			execution_policy::sequential_blas_t,
-            unsigned const m, unsigned const p,
-			value_t const*const a, size_t const*const na,     size_t const*const wa, size_t const*const pia,
-			value_t const*const b, size_t const*const nb,
-			value_t      *const c, size_t const*const nc, size_t const*const wc, size_t const*const pic
-			)
-{
-  mtv(execution_policy::par_blas, m, p, a, na, wa, pia, b, nb, c, nc, wc, pic );
-}
-
-
-
 
 } // namespace tlib::ttv:detail

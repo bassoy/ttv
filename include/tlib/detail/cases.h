@@ -24,7 +24,7 @@ namespace tlib::ttv::detail{
 template<unsigned case_nr, typename size_t>
 inline constexpr bool is_case(unsigned p, unsigned q, size_t const*const pi)
 {
-  static_assert(case_nr > 0u || case_nr < 9u, "tlib::ttv::detail::is_case: only 8 cases from 1 to 8 are covered.");
+  static_assert(case_nr > 0u && case_nr < 9u, "tlib::ttv::detail::is_case: only 8 cases from 1 to 8 are covered.");
 	if constexpr (case_nr == 1u) return p==1u;
 	if constexpr (case_nr == 2u) return p==2u && q == 1u && pi[0] == 1u;
 	if constexpr (case_nr == 3u) return p==2u && q == 2u && pi[0] == 1u;

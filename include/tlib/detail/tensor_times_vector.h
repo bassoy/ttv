@@ -138,25 +138,21 @@ inline int get_blas_threads()
 #endif
 }
 
-inline void set_blas_threads_max()
+/** \brief Restores the number of BLAS threads of the calling thread at destruction
+ *
+ * set_blas_threads changes the setting of the caller: OpenBLAS built with OpenMP takes its threads from omp_set_num_threads,
+ * so a ttv would otherwise leave the next parallel region of the caller with another team size.
+ */
+class blas_threads_scope
 {
-    static const unsigned cores = get_number_cores();
-    set_blas_threads(cores); 
-}
-
-inline void set_blas_threads_min()
-{
-    set_blas_threads(1);
-}
-
-
-template<class size_t>
-inline void set_omp_threads(size_t num)
-{
-#ifdef _OPENMP
-  omp_set_num_threads(num);
-#endif
-}
+public:
+  blas_threads_scope() : previous_(get_blas_threads()) {}
+  ~blas_threads_scope() { set_blas_threads(previous_ > 0 ? previous_ : 1); }
+  blas_threads_scope(blas_threads_scope const&) = delete;
+  blas_threads_scope& operator=(blas_threads_scope const&) = delete;
+private:
+  int previous_;
+};
 
 /** \brief Sets the BLAS threads of a loop thread, MKL and BLIS restore the previous thread-local value at destruction
  *
@@ -249,6 +245,25 @@ private:
 
 
 
+/* @brief Computes number of elements between modes start and finish
+ *
+ * nn = n_{\pi_{start}} * n_{\pi_{start+1}} * ... * n_{\pi_{finish-1}}
+ *
+ * \param n dimension tuple
+ * \param pi layout tuple
+ * \param start starting mode (one-based)
+ * \param finish end mode (one-based, excluded)
+*/
+template<class size_t>
+inline auto product(size_t const*const n, size_t const*const pi, unsigned start, unsigned finish)
+{
+    size_t nn = 1;
+    for(unsigned r = start-1; r<(finish-1); ++r)
+        nn *= n[pi[r]-1];
+    return nn;
+}
+
+/* @brief Checks the layout tuple of C against the one of A and returns pi_A^{-1}(m), the position of m in the layout of A */
 template<class size_t>
 inline unsigned compute_inverse_pia_m(size_t const*const pia, size_t const*const pic,  unsigned const p, unsigned const m)
 {
@@ -256,9 +271,9 @@ inline unsigned compute_inverse_pia_m(size_t const*const pia, size_t const*const
 	for(; k<p; ++k)
 		if(pia[k] == m)
 			break;
-	assert(k != p);
+	if(k == p)
+		throw std::runtime_error("Error in tlib::detail::compute_inverse_pia_m: the mode is not in the layout tuple of A.");
 	auto const inv_pia_m = k+1; // pia^{-1}(m)
-	assert(pia[inv_pia_m-1]==m);
 
 	for(auto i = 0u; i <(inv_pia_m-1); ++i)
 		if(   (pia[i]>m && (pic[i]+1)!=pia[i]) || (pia[i]<m && pic[i]!=pia[i])   )
@@ -268,49 +283,9 @@ inline unsigned compute_inverse_pia_m(size_t const*const pia, size_t const*const
 		if( (pia[i+1]>m && (pic[i]+1)!=pia[i+1]) || (pia[i+1]<m && (pic[i])!=pia[i+1])  )
 			throw std::runtime_error("Error in tlib::detail::compute_inverse_pia_m: end of layout tuples of both tensors are not correct.");
 
-
 	return inv_pia_m;
 }
 
-
-template<class size_t>
-inline auto compute_ninvpia(size_t const*const na, size_t const*const pia, unsigned invpia_m)
-{
-    assert(invpia_m>0u);
-    size_t nn = 1ul;
-    for(auto r = 0u; r<(invpia_m-1); ++r){
-        nn *= na[pia[r]-1];
-    }
-	return nn;
-}
-
-/* @brief Computes number of elements between modes start and finish
- *
- *
- * nn = n_{\pi_{start}} * n_{\pi_{start+1}} * ... * n_{\pi_{finish}}
- *
- * \param n dimension tuple
- * \param pi layout tuple
- * \param start starting mode (one-based)
- * \param finish end mode (one-based)
-*/
-
-template<class size_t>
-inline auto product(size_t const*const n, size_t const*const pi, unsigned start, unsigned finish)
-{
-
-    size_t nn = 1;
-    for(unsigned r = start-1; r<(finish-1); ++r){
-        nn *= n[pi[r]-1];
-    }
-
-    return nn;
-}
-
-
-
-/* @brief Kernel of the gemv calls: BLAS or the simple loops of matrix_times_vector.h */
-enum class kernel { blas, own };
 
 /* @brief How the loop over the gemv calls runs */
 enum class schedule { sequential, loop, taskloop, task };
@@ -337,15 +312,20 @@ struct config
 };
 
 
-/* @brief Decides the case once and describes the work as outer * inner gemv calls
+/* @brief Decides the gemv calls once and describes the work as outer * inner calls
  *
- * Cases 1 to 7 need one call over the whole tensor.
- * Cases 6 and 7 can split it into chunks calls over the nn = n_1 * ... * n_p / n_m rows of the matrix.
- * Chunk i covers [i*nn/chunks, (i+1)*nn/chunks), so the chunks differ by at most one row.
- * In case 8 the first fused_modes modes of the layout form the rows of the gemv matrix.
- * 1 gives slices, mh-1 with mh = pi^{-1}(m) the largest subtensors, and 0 stands for mh-1.
- * The remaining modes form two contiguous blocks, inner between the fused modes and m and outer after m.
- * Call i therefore starts at a + (i / inner) * outer stride + (i % inner) * inner stride, and C without mode m alike.
+ * A and C may be subtensors of larger arrays whose modes are contiguous but cut: the stride of the innermost mode of the
+ * layout is 1, the strides grow along the layout and the modes do not overlap. Every other stride layout throws.
+ *
+ * The first fused_modes modes of the layout form the rows of a column-major gemv matrix, and m forms its columns.
+ * 1 gives slices, mh-1 with mh = pi^{-1}(m) the largest subtensors, and 0 stands for the most modes that are contiguous
+ * in A and in C, at most mh-1. A mode joins the rows only if its stride is the stride of the mode before times its extent.
+ * With m = pi_1 (case 6) the rows are the modes after m, and the gemv matrix is row-major.
+ * The remaining modes are looped over. Neighbouring looped modes with fitting strides form one loop dimension.
+ * The dimensions before m form inner and the dimensions after m form outer, so call i starts at the offset
+ * of the mixed-radix digits of i % inner and i / inner, in A and in C.
+ * Cases 1 to 7 with contiguous modes need one call over the whole tensor, and cases 6 and 7 can split it into chunks calls
+ * over the rows. Chunk i covers [i*nn/chunks, (i+1)*nn/chunks), so the chunks differ by at most one row.
  */
 class plan
 {
@@ -357,48 +337,124 @@ public:
        size_t const*const na, size_t const*const wa, size_t const*const pia,
        size_t const*const nb,
        size_t const*const nc, size_t const*const wc, size_t const*const pic, unsigned chunks = 1u)
-    : m_(m), p_(p)
-    , na_(na,na+p), wa_(wa,wa+p), pia_(pia,pia+p), nb_(nb,nb+1)
-    , nc_(nc,nc+p-1), wc_(wc,wc+p-1), pic_(pic,pic+p-1)
-    , kernel_(k)
+    : kernel_(k)
   {
-    cols_ = na[m-1];
+    if(p == 0u || m == 0u || m > p)
+      throw std::runtime_error("Error in tlib::ttv: the order must be positive and the mode between 1 and the order.");
+    if(nb[0] != na[m-1])
+      throw std::runtime_error("Error in tlib::ttv: the length of b differs from the extent of mode m.");
+    if(!is_valid_view_strides(na, wa, pia, p))
+      throw std::runtime_error("Error in tlib::ttv: the strides of A are not those of a subtensor with contiguous modes.");
+    if(p > 1u && !is_valid_view_strides(nc, wc, pic, p-1u))
+      throw std::runtime_error("Error in tlib::ttv: the strides of C are not those of a subtensor with contiguous modes.");
 
     auto const case67 = is_case<6>(p,m,pia) || is_case<7>(p,m,pia);
     if(chunks == 0u || (chunks > 1u && !case67))
       throw std::runtime_error("Error in tlib::ttv: chunks must be at least 1 and may exceed 1 only in cases 6 and 7.");
 
-    if(case67 && chunks > 1u){
-      nn_ = std::accumulate(na, na+p, std::size_t{1}, std::multiplies<>()) / cols_;
-      if(chunks > nn_)
-        throw std::runtime_error("Error in tlib::ttv: more chunks than rows to split.");
-      single_ = false;
-      first_  = is_case<6>(p,m,pia);
-      chunks_ = chunks;
-      outer_  = chunks;
+    if(p == 1u){
+      call_ = {gemv_call::type::dot, 1u, std::size_t(na[0]), 1u};
       return;
     }
 
-    if(!is_case<8>(p,m,pia))
-      return;
+    auto const mh = compute_inverse_pia_m(pia, pic, p, m); // checks the layout of C against the one of A, also in the cases 1 to 5
 
-    single_ = false;
-    auto const mh = compute_inverse_pia_m(pia, pic, p, m); // also checks the layout of C
-    ld_   = wa[m-1];
+    // layout positions are one-based: position r of A has mode pia[r-1], and A position x of C is x for x < mh and x-1 for x > mh
+    auto const An = [&](unsigned r){ return std::size_t(na[pia[r-1]-1]); };
+    auto const Aw = [&](unsigned r){ return std::size_t(wa[pia[r-1]-1]); };
+    auto const Cn = [&](unsigned s){ return std::size_t(nc[pic[s-1]-1]); };
+    auto const Cw = [&](unsigned s){ return std::size_t(wc[pic[s-1]-1]); };
+    auto const Cpos = [mh](unsigned x){ return x < mh ? x : x-1u; };
 
-    auto const r = fused_modes == 0u ? mh-1 : fused_modes;
-    if(r >= mh)
-      throw std::runtime_error("Error in tlib::ttv: the number of fused modes must lie between 1 and pi^{-1}(m)-1.");
+    for(auto x = 1u; x <= p; ++x)
+      if(x != mh && An(x) != Cn(Cpos(x)))
+        throw std::runtime_error("Error in tlib::ttv: the extents of C differ from those of A without mode m.");
 
-    rows_  = product(na, pia, 1, r+1);
+    // last position in [first,last] such that the modes first..position are contiguous in the given tensor
+    auto const prefix = [](auto const& n, auto const& w, unsigned first, unsigned last, bool free_first){
+      auto end = std::size_t{1};
+      auto started = !free_first;
+      auto pos = first-1u;
+      for(auto r = first; r <= last; ++r){
+        if(n(r) != 1u){
+          if(!started)           started = true;
+          else if(w(r) != end)   break;
+          end = w(r)*n(r);
+        }
+        pos = r;
+      }
+      return pos;
+    };
 
-    inner_ = product(na, pia, r+1, mh);
-    wai_   = wa[pia[r]-1];
-    wci_   = wc[pic[r]-1];   // the modes before m have the same positions in C
+    auto const row_major = mh == 1u;
+    auto first_loop = 0u;   // first looped position of A
+    if(row_major){
+      auto const ra = prefix(An, Aw, 2u, p, true) - 1u;
+      auto const rc = prefix(Cn, Cw, 1u, p-1u, false);
+      rows_ = 1u;
+      auto const r = std::min(ra, rc);
+      ld_   = 0u;
+      for(auto x = 2u; x <= r+1u; ++x){
+        if(ld_ == 0u && An(x) != 1u) ld_ = Aw(x);
+        rows_ *= An(x);
+      }
+      cols_ = An(1u);
+      if(ld_ == 0u) ld_ = cols_;
+      ld_ = std::max(ld_, cols_);
+      first_loop = r+2u;
+    }
+    else{
+      auto rmax = std::min(prefix(An, Aw, 1u, mh-1u, false), prefix(Cn, Cw, 1u, mh-1u, false));
+      auto r = rmax;
+      if(is_case<8>(p,m,pia) && fused_modes != 0u){
+        if(fused_modes >= mh)
+          throw std::runtime_error("Error in tlib::ttv: the number of fused modes must lie between 1 and pi^{-1}(m)-1.");
+        if(fused_modes > rmax)
+          throw std::runtime_error("Error in tlib::ttv: the modes to fuse are not contiguous in A or C.");
+        r = fused_modes;
+      }
+      rows_ = 1u;
+      for(auto x = 1u; x <= r; ++x)
+        rows_ *= An(x);
+      cols_ = An(mh);
+      ld_   = std::max(Aw(mh), rows_);
+      first_loop = r+1u;
+    }
 
-    outer_ = product(na, pia, mh+1, p+1);
-    wao_   = wa[pia[mh]-1];
-    wco_   = wc[pic[mh-1]-1];
+    auto last_inner = false;
+    // loop dimensions, neighbouring modes of one side of m are merged where A and C are contiguous
+    for(auto x = first_loop; x <= p; ++x){
+      if(x == mh || An(x) == 1u)
+        continue;
+      auto const side_inner = x < mh;
+      auto const d = loop_dim{An(x), Aw(x), Cw(Cpos(x))};
+      if(!dims_.empty() && last_inner == side_inner
+         && d.wa == dims_.back().wa*dims_.back().n && d.wc == dims_.back().wc*dims_.back().n){
+        dims_.back().n *= d.n;
+        continue;
+      }
+      dims_.push_back(d);
+      last_inner = side_inner;
+      if(side_inner) ++inner_dims_;
+    }
+    for(auto i = 0u; i < dims_.size(); ++i)
+      (i < inner_dims_ ? inner_ : outer_) *= dims_[i].n;
+
+    call_.t  = row_major ? gemv_call::type::row : gemv_call::type::col;
+    call_.M  = rows_;
+    call_.N  = cols_;
+    call_.ld = ld_;
+    single_  = dims_.empty();
+
+    if(chunks > 1u){
+      if(!single_)
+        throw std::runtime_error("Error in tlib::ttv: chunks need modes that are contiguous in A and in C.");
+      if(chunks > rows_)
+        throw std::runtime_error("Error in tlib::ttv: more chunks than rows to split.");
+      single_ = false;
+      chunks_ = chunks;
+      outer_  = chunks;
+    }
   }
 
   std::size_t rows()   const { return rows_; }
@@ -408,55 +464,52 @@ public:
   std::size_t inner()  const { return inner_; }
   std::size_t calls()  const { return outer_*inner_; }
 
-  /* @brief Runs the one call of cases 1 to 7 with the given number of threads */
+  /* @brief Runs the one call over the whole tensor with the given number of threads */
   template<class value_t>
   void run_single(value_t const*const a, value_t const*const b, value_t *const c, unsigned threads) const
   {
-    namespace ep = execution_policy;
-    auto const run = [&](auto policy){
-      mtv(policy, m_, p_, a, na_.data(), wa_.data(), pia_.data(), b, nb_.data(), c, nc_.data(), wc_.data(), pic_.data());
-    };
-    if(kernel_ == kernel::own){
-      if(threads > 1u) run(ep::par);
-      else             run(ep::seq);
-    }
-    else{
+    if(kernel_ == kernel::blas)
       set_blas_threads(threads);
-      if(threads > 1u) run(ep::par_blas);
-      else             run(ep::seq_blas);
-    }
+    run_gemv(kernel_, threads, call_, a, b, c);
   }
 
-  /* @brief Runs gemv call i of case 8 */
+  /* @brief Runs gemv call i, which is a chunk of the one call if the plan has chunks */
   template<class value_t>
   void run_call(std::size_t i, value_t const*const a, value_t const*const b, value_t *const c) const
   {
     if(chunks_ > 1u){
-      auto const j = i*nn_/chunks_, n = (i+1)*nn_/chunks_ - j;
-      auto const own = kernel_ == kernel::own;
-      if(first_ && own)  gemv_row     (a+j*cols_, b, c+j, n, cols_, cols_);   // A(nn,nm) row-major
-      else if(first_)    gemv_row_blas(a+j*cols_, b, c+j, n, cols_, cols_);
-      else if(own)       gemv_col     (a+j,       b, c+j, n, cols_, nn_);     // A(nn,nm) column-major
-      else               gemv_col_blas(a+j,       b, c+j, n, cols_, nn_);
+      auto const j = i*rows_/chunks_, n = (i+1)*rows_/chunks_ - j;
+      auto g = call_;
+      g.M = n;
+      auto const row = call_.t == gemv_call::type::row;
+      run_gemv(kernel_, 1u, g, a + (row ? j*ld_ : j), b, c + j);
       return;
     }
-    auto const k = i / inner_, j = i % inner_;
-    auto const*const aa = a + k*wao_ + j*wai_;
-    auto      *const cc = c + k*wco_ + j*wci_;
-    if(kernel_ == kernel::own) gemv_col     (aa, b, cc, rows_, cols_, ld_);
-    else                       gemv_col_blas(aa, b, cc, rows_, cols_, ld_);
+    auto offset_a = std::size_t{0}, offset_c = std::size_t{0};
+    auto const digits = [&](std::size_t x, std::size_t first, std::size_t last){
+      for(auto d = first; d < last; ++d){
+        auto const& dim = dims_[d];
+        offset_a += (x % dim.n) * dim.wa;
+        offset_c += (x % dim.n) * dim.wc;
+        x /= dim.n;
+      }
+    };
+    digits(i % inner_, 0u, inner_dims_);
+    digits(i / inner_, inner_dims_, dims_.size());
+    run_gemv(kernel_, 1u, call_, a + offset_a, b, c + offset_c);
   }
 
 private:
-  unsigned m_, p_;
-  std::vector<std::size_t> na_, wa_, pia_, nb_, nc_, wc_, pic_;
+  struct loop_dim { std::size_t n, wa, wc; };
+
   kernel kernel_;
+  gemv_call call_;
   bool single_ = true;
   std::size_t rows_ = 0, cols_ = 0, ld_ = 0;
-  std::size_t nn_ = 0, chunks_ = 1;   // cases 6 and 7
-  bool first_ = false;                // m = pi_1 (case 6), otherwise m = pi_p (case 7)
+  std::size_t chunks_ = 1;
   std::size_t outer_ = 1, inner_ = 1;
-  std::size_t wao_ = 0, wco_ = 0, wai_ = 0, wci_ = 0;
+  std::vector<loop_dim> dims_;   // inner dimensions first, then the outer ones
+  std::size_t inner_dims_ = 0;
 };
 
 
@@ -530,6 +583,8 @@ inline void execute(plan const& pl, config const& cf, value_t const*const a, val
   auto const threads = cf.loop_threads * cf.blas_threads;
   if(threads > cores)
     throw std::runtime_error("Error in tlib::ttv: loop threads times BLAS threads exceed the cores.");
+
+  auto const restore = blas_threads_scope{};
 
   if(cf.place == placement::spread || threads == cores || threads == 1u){
     execute_spread(pl, cf, a, b, c);
@@ -624,151 +679,25 @@ inline void ttv(
               value_t *c, size_t const*const nc, size_t const*const wc, size_t const*const pic
         )
 {
-
   static const unsigned cores = get_number_cores();	
 
-	if(!is_case<8>(p,q,pia)){
-    set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
-		mtv(execution_policy::par_blas, q, p,  a, na, wa, pia,  b, nb,  c, nc, wc, pic);
-		return;
-	}
+  if(!is_case<8>(p,q,pia)){
+    auto const pl = plan(plan::subtensors, kernel::blas, q, p, na, wa, pia, nb, nc, wc, pic);
+    execute(pl, config_of(execution_policy::par_blas, fusion_policy::all, pl), a, b, c);
+    return;
+  }
 
-//=> compute `par-loop-count` with `par-loop` with `qD` slices
-//=> IF `par-loop-count` > `num-procs` THEN use `par-loop` with `qD` slices.
-//=> ELSE compute `par-loop-count` with `par-loop` with `2D` slices 
-//    => IF `par-loop-count` > `num-procs` THEN use `par-loop` with `2D` slices
-//    => ELSE use `par-gemv` with `qD` slices (`par-gemv` with `2D` slices does perform for non-symmetric and symmetric tensor shapes)
-    
-    assert(is_case<8>(p,q,pia));
-    assert(q>0);
-    assert(p>2);
-    
-    auto const qh = inverse_mode(pia, pia+p, q);
+  // inner = n[pi[2]] * ... * n[pi[qh-1]] with pi[qh] = q, outer = n[pi[qh+1]] * ... * n[pi[p]]
+  auto const qh    = inverse_mode(pia, pia+p, q);
+  auto const inner = product(na, pia, 2, qh);
+  auto const outer = product(na, pia, qh+1,p+1);
 
-    // inner = n[pi[2]] * ... * n[pi[qh-1]] with pi[qh] = q
-    auto const inner = product(na, pia, 2, qh);    
-      
-    // outer = n[pi[qh+1]] * n[pi[qh+2]] * ... * n[pi[p]]
-    auto const outer = product(na, pia, qh+1,p+1);
-        
-    if( outer >= cores){
-        ttv(execution_policy::par_loop, slicing_policy::subtensor, fusion_policy::all,
-            q, p,
-            a, na, wa, pia,
-            b, nb,
-            c, nc, wc, pic );
-    }
-    else {
-      if(inner*outer >= cores) {
-          ttv(execution_policy::par_loop, slicing_policy::slice, fusion_policy::all,
-              q, p,
-              a, na, wa, pia,
-              b, nb,
-              c, nc, wc, pic );
-      }
-      else{
-          ttv(execution_policy::par_blas, slicing_policy::subtensor, fusion_policy::all,
-              q, p,
-              a, na, wa, pia,
-              b, nb,
-              c, nc, wc, pic );
-      }
-    }
+  if( outer >= cores)
+    ttv(execution_policy::par_loop, slicing_policy::subtensor, fusion_policy::all, q, p, a, na, wa, pia, b, nb, c, nc, wc, pic );
+  else if(inner*outer >= cores)
+    ttv(execution_policy::par_loop, slicing_policy::slice,     fusion_policy::all, q, p, a, na, wa, pia, b, nb, c, nc, wc, pic );
+  else
+    ttv(execution_policy::par_blas, slicing_policy::subtensor, fusion_policy::all, q, p, a, na, wa, pia, b, nb, c, nc, wc, pic );
 }
-
-/*
-
-
-template<class value_t, class size_t>
-inline void ttv(
-        parallel_policy::batched_gemv_t, slicing_policy::subtensor_t, fusion_policy::all_t,
-        unsigned const q, unsigned const p,
-        const value_t *a, size_t const*const na, size_t const*const wa, size_t const*const pia,
-        const value_t *b, size_t const*const nb, size_t const*const pib,
-        value_t *c, size_t const*const nc, size_t const*const wc
-        )
-{
-    auto is_cm = pib[0] == 1;
-
-    set_blas_threads_max();
-    assert(get_blas_threads() > 1 || get_blas_threads() <= int(cores));
-    
-    if(!is_case<8>(p,q,pia)){
-        if(is_cm)
-            mtm_cm(q, p,  a, na, pia, b, nb, c, nc );
-        else
-            mtm_rm(q, p,  a, na, pia, b, nb, c, nc );
-    }
-    else {
-        assert(is_case<8>(p,q,pia));
-        assert(q>0);
-        assert(p>2);
-#ifdef USE_MKL
-
-        auto const qh = compute_inverse_pia_m( pia, pic, p, q );
-
-        // num = n[pi[qh+1]] * n[pi[qh+2]] * ... * n[pi[p]]
-        auto pp = product(na, pia, qh+1,p+1);
-
-        // w[pi[q]]  = 1 * n[pi[1]] * n[pi[2]] * ... * n[pi[qh-1]]
-        auto const waq = wa[pia[qh]-1];
-        auto const wcq = wc[pia[qh]-1];
-
-        // num = n[pi[1]] * n[pi[2]] * ... * n[pi[qh-1]] with pi[qh] = q
-        auto const nnq = product(na, pia, 1, qh);
-
-        auto m      = nc[q-1];
-        auto nq     = na[q-1];
-
-
-        using index_t = MKL_INT;
-        using vector  = std::vector<value_t>;
-        using ivector = std::vector<index_t>;
-        using vvector = std::vector<value_t*>;
-
-        const auto L =  is_cm ? CblasColMajor : CblasRowMajor;
-        const auto Ta = std::vector<CBLAS_TRANSPOSE>(pp,CblasNoTrans);
-        const auto Tb = std::vector<CBLAS_TRANSPOSE>(pp,is_cm ? CblasTrans : CblasNoTrans);
-
-        auto Ma = ivector(pp, is_cm ? nnq :   m);
-        auto Na = ivector(pp, is_cm ?   m : nnq);
-        auto Ka = ivector(pp, nq);
-
-        auto ALPHAa = vector(pp,1.0);
-        auto BETAa  = vector(pp,0.0);
-
-        auto LDAa = ivector(pp, is_cm ? nnq :  nq);
-        auto LDBa = ivector(pp, is_cm ?   m : nnq);
-        auto LDCa = ivector(pp, is_cm ? nnq : nnq);
-
-        auto Ba = vvector(pp,nullptr);
-        auto Aa = vvector(pp,nullptr); // (value_t*)b
-        auto Ca = vvector(pp,nullptr);
-
-        for(size_t k = 0u; k < pp; ++k){
-            Aa[k] = is_cm ? (value_t*)a+k*waq : (value_t*)b;
-            Ba[k] = is_cm ? (value_t*)b       : (value_t*)a+k*waq;
-            Ca[k] = c+k*wcq;
-        }
-
-        const auto gcount = index_t(pp);
-        const auto gsize  = ivector(pp,1);
-
-        if constexpr (std::is_same_v<value_t,double>){
-            cblas_dgemm_batch (L,Ta.data(),Tb.data(), Ma.data(),Na.data(),Ka.data(), ALPHAa.data(), (const value_t**)Aa.data(),LDAa.data(), (const value_t**)Ba.data(),LDBa.data(), BETAa.data(), Ca.data(),LDCa.data(), gcount, gsize.data());
-        }
-        else{
-            cblas_sgemm_batch (L,Ta.data(),Tb.data(), Ma.data(),Na.data(),Ka.data(), ALPHAa.data(), (const value_t**)Aa.data(),LDAa.data(), (const value_t**)Ba.data(),LDBa.data(), BETAa.data(), Ca.data(),LDCa.data(), gcount, gsize.data());
-        }
-#endif
-    }
-}
-
-
-*/
-
-
 
 } // namespace tlib::ttv::detail
-

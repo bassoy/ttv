@@ -36,9 +36,15 @@ ttv(std::size_t const contraction_mode,
 
     auto const*const aptr = static_cast<T const*const>(ainfo.ptr);    // extract data an shape of input array  
     auto na        = std::vector<std::size_t>(ainfo.shape  .begin(), ainfo.shape  .end());
-    auto wa        = std::vector<std::size_t>(ainfo.strides.begin(), ainfo.strides.end());    
-    //auto nna       = ainfo.size;  
-    std::for_each(wa.begin(), wa.end(), [sizeofT](auto& w){w/=sizeofT;});
+    auto wa        = std::vector<std::size_t>(p);
+    // The strides of the array go to the library as they are. The library accepts a view only if its modes are contiguous but cut,
+    // so a view with a step in the last mode, a negative stride or a transposed view raises an error and is never copied.
+    for(auto i = 0u; i < p; ++i){
+      auto const w = ainfo.strides.at(i);
+      if(w < 0 || (w == 0 && na[i] != 1) || w % py::ssize_t(sizeofT) != 0)
+        throw std::invalid_argument("Error calling ttvpy::ttv: the array has a non-positive or non-element stride, which is not supported. Pass a C-contiguous array or a view that cuts whole rows.");
+      wa[i] = std::size_t(w) / sizeofT;
+    }
 
 
     auto       pia = std::vector<size_t>(p);
@@ -47,6 +53,8 @@ ttv(std::size_t const contraction_mode,
     auto const& binfo = b.request(); // request a buffer descriptor from Python of type py::buffer_info
     auto const*const bptr = static_cast<T const*const>(binfo.ptr);    // extract data an shape of input array
     auto const nb  = std::vector<std::size_t>(binfo.shape.begin(), binfo.shape.end());
+    if(binfo.ndim != 1 || py::ssize_t(sizeofT) != binfo.strides.at(0))
+      throw std::invalid_argument("Error calling ttvpy::ttv: the vector must be one-dimensional and contiguous.");
     //auto const nnb = binfo.size;
     //auto const pb  = binfo.ndim;
   
@@ -64,8 +72,7 @@ ttv(std::size_t const contraction_mode,
     auto* cptr        = static_cast<T*>(cinfo.ptr);    // extract data an shape of input array  
     auto nnc          = std::size_t(cinfo.size);
 
-    std::fill(cptr, cptr+nnc,T{});
-  
+    (void)nnc; // the kernels overwrite c
 #ifndef _OPENMP
     ttv<T>(execution_policy::seq,       slicing_policy::subtensor, fusion_policy::none, q, p, aptr, na.data(), wa.data(), pia.data(),  bptr, nb.data(),  cptr, nc.data(), wc.data(), pic.data());
 #elif defined(USE_OPENBLAS) || defined(USE_MKL)
