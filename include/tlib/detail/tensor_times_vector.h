@@ -138,20 +138,45 @@ inline int get_blas_threads()
 #endif
 }
 
-/** \brief Restores the number of BLAS threads of the calling thread at destruction
+/** \brief Restores the number of BLAS threads of the calling thread at destruction, only if the ttv changed it
  *
  * set_blas_threads changes the setting of the caller: OpenBLAS built with OpenMP takes its threads from omp_set_num_threads,
  * so a ttv would otherwise leave the next parallel region of the caller with another team size.
+ * A chain of ttv calls with the same count therefore makes no extra set call: the destructor reads the count and sets it
+ * only when it differs. OpenBLAS with OpenMP derives its count from the OpenMP count at every call, so only that one is set.
+ * The scope does nothing inside a parallel region, since a restore there would race with the sets of the other threads,
+ * and nothing if the BLAS reports no count, as BLIS does before its first set.
  */
 class blas_threads_scope
 {
 public:
-  blas_threads_scope() : previous_(get_blas_threads()) {}
-  ~blas_threads_scope() { set_blas_threads(previous_ > 0 ? previous_ : 1); }
+  blas_threads_scope()
+  {
+#ifdef _OPENMP
+    if(omp_in_parallel())
+      return;
+#endif
+    previous_ = get_blas_threads();
+  }
+
+  ~blas_threads_scope()
+  {
+    if(previous_ <= 0 || get_blas_threads() == previous_)
+      return;
+#if defined USE_OPENBLAS && defined _OPENMP
+    if(openblas_get_parallel() == 2){
+      omp_set_num_threads(previous_);
+      return;
+    }
+#endif
+    set_blas_threads(previous_);
+  }
+
   blas_threads_scope(blas_threads_scope const&) = delete;
   blas_threads_scope& operator=(blas_threads_scope const&) = delete;
+
 private:
-  int previous_;
+  int previous_ = 0;
 };
 
 /** \brief Sets the BLAS threads of a loop thread, MKL and BLIS restore the previous thread-local value at destruction

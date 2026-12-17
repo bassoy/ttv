@@ -72,6 +72,8 @@ private:
 using blas_int = MKL_INT;
 #elif defined USE_OPENBLAS
 using blas_int = blasint;
+#elif defined USE_BLIS
+using blas_int = f77_int;   // 64 bits in an ILP64 build of BLIS
 #else
 using blas_int = int;
 #endif

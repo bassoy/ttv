@@ -268,6 +268,7 @@ TEST(TensorTimesVector, CallerThreadsAreRestored)
 	namespace ep = execution_policy; namespace sp = slicing_policy; namespace fp = fusion_policy;
 	auto rng = std::mt19937(11u);
 	auto const saved = omp_get_max_threads();
+	detail::set_blas_threads(2);   // BLIS reports no count before its first set, and the scope restores only a count
 	omp_set_num_threads(3);
 	auto const blas_before = detail::get_blas_threads();
 	for(auto q = 1ul; q <= 3ul; ++q){
